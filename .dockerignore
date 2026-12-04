@@ -3,3 +3,4 @@ out/
 .git/
 *.md
 !README.md
+out-full/

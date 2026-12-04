@@ -125,3 +125,32 @@ the diagnosis and the fix (spec §11).
   quotes one step before flatten must centre on the mid, and quotes 1,000
   steps earlier must skew well below it. The surviving mutant now fails.
 
+
+## 8. A–S spread lost precision at small γ (M7 review)
+
+- **What I generated:** `δ = γσ²τ + (2/γ)·ln(1 + γ/k)` written as
+  `(2.0 / gamma) * (1.0 + gamma / k).ln()`.
+- **Symptom:** the new `gamma0_is_the_small_gamma_limit` property (γ = 1e-12
+  must match the γ → 0 limit 2/k) failed. It gave δ = 4.0923 against 4.0921
+  at k = 0.49: forming `1 + x` throws away most of `x`'s digits before the
+  log.
+- **Impact on shipped results:** negligible. At γ = 1e-4 the error is about
+  1e-12 relative.
+- **Fix:** `(gamma / k).ln_1p()`. The property now holds, and `as_gamma0` is
+  implemented as the exact limit.
+
+## 9. A mutation-testing harness that tested nothing (M8)
+
+- **What I generated:** a zsh loop that plants a mutant, runs `cargo test
+  $tests` and greps for `panicked`.
+- **Symptom:** all 9 mutants "survived", including ones that a direct run
+  showed were caught.
+- **Diagnosis:** zsh does not word-split an unquoted `$tests`, so cargo got
+  `--lib traders` as one argument and exited with a usage error. No test ran,
+  nothing panicked, and the harness reported every mutant as surviving.
+- **Fix:** `${=tests}`. The harness now also counts `test result` lines, so
+  "ran nothing" can no longer pass as "survived". With the fix, 10/10 M8
+  mutants were caught, after one test was strengthened (the sniper fee
+  statistic: gross − net must equal the taker fee).
+- **Lesson:** a check that cannot fail is not a check, and that includes
+  checks on tests.

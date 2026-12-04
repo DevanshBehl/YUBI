@@ -13,7 +13,7 @@ test:
 	cargo test --locked
 
 bench-full:
-	cargo run --release --locked -- bench --config-dir configs --out out --full
+	cargo run --release --locked -- bench --config-dir configs --out out-full --full --fees-report docs/RESULTS_FEES.md
 
 run-local:
 	cargo run --release --locked -- bench --config-dir configs --out out

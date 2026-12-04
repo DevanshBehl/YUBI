@@ -37,6 +37,18 @@ impl Fundamental {
     pub fn new(cfg: &RunConfig, rng: &mut ChaCha8Rng) -> Self {
         let f: &FundamentalConfig = &cfg.regime.fundamental;
         let dt = cfg.base.sim.dt;
+        // Drawn first, and only when enabled, so regimes without it keep
+        // their exact streams.
+        let drift_sign = if f.random_drift_sign && rng.gen_bool(0.5) {
+            -1.0
+        } else {
+            1.0
+        };
+        let mu = if f.random_drift_sign {
+            drift_sign * f.mu.abs()
+        } else {
+            f.mu
+        };
         let flash = f.jump_cluster.as_ref().map(|c| {
             let sigma_step = f.sigma * dt.sqrt();
             let direction = if rng.gen_bool(c.down_prob) { -1.0 } else { 1.0 };
@@ -68,7 +80,7 @@ impl Fundamental {
         });
         Fundamental {
             v: cfg.base.engine.initial_reference as f64,
-            drift: f.mu * dt,
+            drift: mu * dt,
             vol_step: f.sigma * dt.sqrt(),
             jump_poisson: (f.jump_rate > 0.0)
                 .then(|| Poisson::new(f.jump_rate * dt).expect("validated")),
@@ -77,6 +89,11 @@ impl Fundamental {
             flash,
             next_flash: 0,
         }
+    }
+
+    /// Drift this session, ticks per step (sign drawn per seed if enabled).
+    pub fn drift_per_step(&self) -> f64 {
+        self.drift
     }
 
     pub fn value(&self) -> f64 {

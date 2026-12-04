@@ -159,9 +159,16 @@ Parameters are calibrated against written targets in `docs/CALIBRATION.md` (tuni
 | `MomentumTrader` | Trades in the direction of the EWMA of recent mid returns when it exceeds a threshold | Trend-chasing flow |
 | `Sniper` | Low latency; after a fundamental jump, IOCs any quote on the wrong side of the new `V`, **fee-aware like `InformedTrader`** (M3 review) | **Adversarial** stale-quote picker |
 
-The population is built from the regime TOML: every kind with `count > 0`, plus the market maker. `MomentumTrader` and `Sniper` are implemented at M8; until then a regime with a non-zero count for either is refused with an error, and the shipped regimes set both to 0.
+The population is built from the regime TOML: every kind with `count > 0`, plus the market maker.
 
-Regimes: `calm`, `trending` (μ ≠ 0), `volatile` (high σ plus jumps) and `toxic` (high informed share). **`heldout_flash`** (a large jump cluster plus one-sided flow) is **never used for tuning**. Report it separately.
+*(M8)* As implemented:
+- **`MomentumTrader`:** EWMA (half-life `halflife_s`) of the mark mid's per-step change. When `|ewma| > threshold` (ticks/step) and `cooldown_steps` have passed, it sends one IOC of `size` lots at the touch in the EWMA's direction. It never sees `V`.
+- **`Sniper`:** sees `V`. On a step with `|V_t − V_{t−1}| > jump_threshold` it sweeps every visible level with edge `> min_edge + taker fee(price)` against `V` (asks below `V`, bids above), as one IOC per side, limited at the worst qualifying price and capped at `max_size` lots. Latency 1 against the MM's 2.
+- **Shipped population:** one sniper in every regime; one momentum trader in trending, volatile and heldout_flash.
+- **Calibration:** the momentum threshold (0.04) and toxic's informed θ (2.5) were calibrated in M8 (docs/CALIBRATION.md).
+- **`Simulation::add_trader`** injects extra traders (tests and external scenarios).
+
+Regimes: `calm`, `trending` (|μ| ≠ 0, **sign drawn per seed**, ±μ 50/50 from the fundamental stream, `random_drift_sign`, M7 review: a market-neutral evaluation must not depend on the drift's sign), `volatile` (high σ plus jumps) and `toxic` (high informed share). **`heldout_flash`** (a large jump cluster plus one-sided flow) is **never used for tuning**. Report it separately.
 
 `heldout_flash` has **no fixed step numbers** *(M1 review)*. From the seed's fundamental stream: the direction (down with `down_prob` = 0.5, else up); the first jump's step, uniform over `[window_start_frac, window_end_frac]` of the tradable session (Open after warmup, before flatten; validated at load for every possible draw); `count − 1` further jumps at gaps ~ U[`gap_min_s`, `gap_max_s`]; each jump `d·|N(size_sigmas, size_sd_sigmas)|·σ·√dt` ticks, i.e. sized in multiples of the regime's per-step σ (default 5 jumps of ≈ 8σ). The one-sided noise burst starts at the first jump, goes in the crash direction with probability `burst_one_sided_prob`, and lasts `burst_duration_s`, so its timing and direction are seeded too.
 
@@ -200,6 +207,12 @@ Finite horizon with `τ = (T − t)·dt`, where **T is the start of the flatten 
 **Implementation choices (M7):**
 - **Obligation clamp** (deliberate, M6 review; `avellaneda.obligation_clamp = true`): a rounded spread wider than `obligation.max_spread_ticks` becomes the `max_spread`-tick integer window whose centre is nearest `r`. After a touch shift (§5.4) the other side is pulled in, so the width never exceeds the limit. This trades model optimality for §7.1 compliance. The per-run share of quoting steps where it binds is `clamp_pct`.
 - **γ:** one global value, chosen by `tune-as` over `avellaneda.gamma_grid` on the tuning regimes and tuning seeds with the same lexicographic objective as the naive baseline (§8). No per-regime γ.
+  - **Pre-declared extension rule** *(M7 review)*: while the optimum is at the grid's lower edge, add the next decade down (γ_min/10) and search again, on tuning seeds only, at most 6 times.
+  - **M7 history:** the M7 grid {1e-4 … 1e-2} hit its lower edge at 1e-4. The rule added 1e-5, and the optimum stayed at 1e-4, now interior.
+  - **M8:** on the recalibrated environment the same rule picked **γ = 3e-4**, with no extension needed.
+  - `tune-as` prints the implied skew `γ·σ²·τ` per lot at mid-session.
+- **`as_gamma0`** *(M7 review)*: the `γ → 0` limit, `r = s` (no skew) and `δ = 2/k`. Same estimators, clamp and quoter. It isolates what the inventory skew is worth.
+- `δ` uses `ln_1p(γ/k)`: `ln(1 + γ/k)` loses precision at small `γ/k`.
 - Order handling is the shared `agent::quoting::Quoter` (§5.4). After a kill switch trip, A–S stops quoting (like naive).
 
 ### 5.3 Online estimators (`estimators.rs`, no lookahead, MUST be causal)
@@ -287,15 +300,20 @@ Layer 1 checks the gate against a reference model under 512 random op streams. L
 
 ### 7.1 Market-maker obligations *(M5 review)*
 
-These apply to **every** MM strategy (`[obligation]` in `base.toml`). A step counts as *present* when the MM has both sides resting, each with ≥ `min_size_lots` (1), and its own spread (best own ask − best own bid) is ≤ `max_spread_ticks` (6, a venue-style spread rule). Presence is measured over the Open steps after warmup and **before flatten mode**: flatten is one-sided by design (§4.1), so it is excluded. Quote pulling by the toxicity layer and a kill switch trip are not excused; they count as absence. A run **meets** the obligation when presence ≥ `min_presence`.
+These apply to **every** MM strategy (`[obligation]` in `base.toml`). A step counts as *present* when the MM has both sides resting, each with ≥ `min_size_lots` (1), **of comparable size** *(M7 review)*: `min(bid_size, ask_size) ≥ min_size_ratio · max(bid_size, ask_size)` with `min_size_ratio = 0.5`, where a side's size is the MM's total quantity at its best own price on that side; and its own spread (best own ask − best own bid) is ≤ `max_spread_ticks` (6, standing in for the venue's maximum bid-ask range). Presence is measured over the Open steps after warmup and **before flatten mode**: flatten is one-sided by design (§4.1), so it is excluded. Quote pulling by the toxicity layer and a kill switch trip are not excused; they count as absence. A run **meets** the obligation when presence ≥ `min_presence`.
 
-**`min_presence = 0.50`** *(M6 review)* is anchored to EU MiFID II **RTS 8**, Commission Delegated Regulation (EU) 2017/578 (market making agreements and schemes), **Article 1**. An investment firm pursuing a market making strategy must sign a market making agreement where, during at least half of the trading days over a one-month period, it *"(a) post[s] firm, simultaneous two-way quotes of comparable size and competitive prices"* and *"(b) deal[s] on [its] own account in at least one financial instrument on one trading venue for at least 50 % of the daily trading hours of continuous trading at the respective trading venue, excluding opening and closing auctions"*.
+**`min_presence = 0.50`** *(M6 review)* is anchored to EU MiFID II **RTS 8**, Commission Delegated Regulation (EU) 2017/578 (market making agreements and schemes), **Article 1**. An investment firm pursuing a market making strategy must sign a market making agreement where, during at least half of the trading days over a one-month period, it *"(a) post[s] firm, simultaneous two-way quotes of comparable size and competitive prices"* and *"(b) deal[s] on [its] own account in at least one financial instrument on one trading venue for at least 50 % of the daily trading hours of continuous trading at the respective trading venue, excluding opening and closing auctions"*. Verified at the M7 review against legislation.gov.uk (https://www.legislation.gov.uk/eur/2017/578) and the FCA Handbook (Delegated Reg. (EU) 2017/578, Art. 1). The same article defines the terms, and each maps onto one rule here:
 
-Caveats:
-- **Source of the wording:** the quotes match the EUR-Lex (CELEX 32017R0578) text and the FCA Handbook copy as excerpted by a search engine. The official pages could not be fetched from this environment, so the wording is not checked against the official text.
-- **Where the 50% sits:** in Article 1, not Article 2. The 50% is attached to the trading-hours condition, which is read together with the two-way-quote condition. We use it as a per-session presence floor on firm two-way quotes. This is an analogy (our session is one continuous-trading period; there is no monthly "half of the trading days" test), not a claim of legal equivalence. Article 2 sets out what the agreement must contain, with the presence obligations themselves left to the venue.
+| RTS 8 Art. 1 term | Meaning | Rule here |
+|---|---|---|
+| ≥ 50% of daily continuous-trading hours, excluding opening and closing auctions | time share | `min_presence = 0.50` of Open steps after warmup and before flatten (our "auctions": warmup and flatten) |
+| "simultaneous two-way quotes" | bid and ask present at the same time | both sides resting at the same step |
+| "comparable size" | sizes not diverging by more than 50% | `min_size_ratio = 0.5` |
+| "competitive prices" | within the venue's maximum bid-ask range | `max_spread_ticks = 6` |
 
-Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread when two-sided), `obligation_met`, `kill_step` and `kill_reason`. The summary marks a strategy **FAILING** in any regime where fewer than `min_met_rate` (95%) of its runs met the obligation, regardless of PnL. `tune-naive` searches only half-spreads that meet the obligation in every tuning regime.
+Caveat: this is an **analogy**, not a claim of legal equivalence. Our session is one continuous-trading period, so there is no monthly "half of the trading days" test, and the 6-tick range is our venue rule, not a real venue's.
+
+Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread when two-sided), `size_fail_pct` (% of measured steps lost only to the comparable-size rule), `obligation_met`, `kill_step` and `kill_reason`. The summary marks a strategy **FAILING** in any regime where fewer than `min_met_rate` (95%) of its runs met the obligation, regardless of PnL. `tune-naive` searches only half-spreads that meet the obligation in every tuning regime.
 
 ---
 
@@ -313,12 +331,12 @@ Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread 
 - quotes and messages sent; kill-switch trips;
 - **strategy decision latency p50/p99/max** from `std::time::Instant`. This is written to a separate file and is not part of deterministic output.
 
-**`bench`:** strategies `[naive, as, as_tox, (as_tox_logreg)]` × regimes × seeds, for the base fee schedule and each `bench.fee_cases` entry *(M1 review)*. The summary header prints each schedule's fee per lot in ticks at the reference price, so the fee scale is visible next to the spreads. MM metrics start at the MM's first quote (§4.1).
+**`bench`:** strategies `[naive_tuned, naive, as, as_gamma0, as_tox, (as_tox_logreg)]` × regimes × seeds, **base fee schedule only** in `make run` *(M7 review)*; `make bench-full` (`bench --full`) adds each `bench.fee_cases` entry *(M1 review)* and writes the fee-sensitivity summary to `docs/RESULTS_FEES.md`. The summary header prints each schedule's fee per lot in ticks at the reference price, so the fee scale is visible next to the spreads. MM metrics start at the MM's first quote (§4.1).
 - Seeds `0..N_tune` are used for any manual tuning. Report on **disjoint seeds** `1000..1000+N_eval`, plus `heldout_flash`.
 - Parallelize runs with `std::thread::scope`, and collect results sorted by `(strategy, regime, seed)` so the output is deterministic.
 - **Statistics:** mean ± 95% CI (t-distribution) per metric. **Paired** difference vs `bench.baseline` on the same seed, with a paired t-statistic and win rate (ties count ½).
 - **Baseline** *(M4 review; objective M6 review)*: `naive_tuned`, the naive quoter with its half-spread grid-searched over `naive.tune_grid` ({1.0, 1.5, …, 5.0} ticks; fractional h quotes `floor(mid − h)`, `ceil(mid + h)`) by `tune-naive` on the **tuning** regimes and **tuning seeds** only, and frozen in `naive.tuned_half_spread`. One global value, chosen **lexicographically**: (i) the most tuning regimes where the §7.1 obligation is met (≥ 95% of runs), then (ii) the highest PnL@V averaged over the tuning regimes. Not per regime: a per-regime value would give the baseline regime knowledge no strategy has, and none exists for the held-out regime. If the baseline FAILS the obligation in a regime, it stays the baseline there, marked FAILING. The untuned `naive` (h = 2) is still reported. A–S's γ is chosen the same way (`tune-as`, §5.2).
-- **Sizing** *(M4 review)*: 100 eval seeds per regime (`1000..1100`), 50 tuning seeds, a 5,000-step (500 s) open session, base fees and every fee case; the held-out regime is reported in its own section.
+- **Sizing** *(M4 review; fees M7 review)*: 100 eval seeds per regime (`1000..1100`), 50 tuning seeds, a 5,000-step (500 s) open session, base fees (fee cases in `bench-full`); the held-out regime is reported in its own section.
 - **Outputs:** `out/results.csv` (one row per run), `out/summary.md` (the tables pasted into SUBMISSION.md) and `out/latency.csv`, plus a printed summary table on stdout.
 
 **Time budget (MUST):** *(M4 review: 100 eval seeds; `make run` ≤ 60 s locally, pulls excluded)* default `make run` sizing was about 20 eval seeds × 5 regimes × 3 strategies, with steps per session sized so the full pipeline including the cold Docker build fits in **< 150 s on 2 vCPUs**. `make bench-full` runs a larger configuration (not used by the evaluator).
@@ -354,7 +372,7 @@ Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread 
 | `ledger_props.rs` | §6 conservation and reconciliation |
 | `risk_props.rs` | §7 invariants under random and adversarial action streams |
 | `strategy_props.rs` | §5.4 rounding and sanity; A–S monotonicity (higher q gives a lower r; higher σ gives a wider δ); estimators are causal (perturbing future data doesn't change the current estimate) |
-| `adversarial.rs` | Empty or one-sided book; zero liquidity; a huge market order; jump of ±50σ; 100% informed flow (MM loss bounded by the kill switch); sniper-only flow; session close with inventory; pathological configs rejected at load |
+| `adversarial.rs` | Empty or one-sided book; zero liquidity; a huge market order; jump of ±50σ; 100% informed flow (MM loss bounded by the kill switch); sniper-only flow; session close with inventory; pathological configs rejected at load. *(M8)* "Zero liquidity" = no takers at all (a market with no LPs is refused at load); "50σ" = 50 × σ in ticks/√s (50 ticks in calm) |
 | `determinism.rs` | §9 |
 | `golden.rs` | Fixed command stream gives the checked-in events JSON |
 

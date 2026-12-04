@@ -30,7 +30,7 @@ use crate::engine::{
     SequencedCommand, Side,
 };
 use crate::ledger::{Fees, Ledger};
-use crate::metrics::{EnvTracker, MmTracker, RunId, RunResult, Totals};
+use crate::metrics::{EnvTracker, MmTracker, RunId, RunResult, Taker, Totals};
 use crate::risk::{GateCtx, RiskGate};
 use fundamental::Fundamental;
 use latency::LatencyQueue;
@@ -38,7 +38,9 @@ use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use session::{flatten_at, status_at, Warmup};
-use traders::{InformedTrader, LiquidityProvider, NoiseTrader, Trader, World};
+use traders::{
+    InformedTrader, LiquidityProvider, MomentumTrader, NoiseTrader, Sniper, Trader, World,
+};
 
 // ---------------------------------------------------------------------------
 // RNG streams
@@ -53,6 +55,8 @@ pub mod stream {
     pub const INFORMED: u64 = 12;
     pub const MOMENTUM: u64 = 13;
     pub const SNIPER: u64 = 14;
+    /// Traders added with `Simulation::add_trader` (no RNG stream).
+    pub const EXTERNAL: u64 = 99;
 
     pub fn participant(kind: u64, index: u64) -> u64 {
         (kind << 32) | index
@@ -143,13 +147,14 @@ fn population(
     add(stream::INFORMED, inf.count, inf.latency, &|r| {
         Box::new(InformedTrader::new(inf, r))
     });
-    for (kind, count) in [("momentum", t.momentum.count), ("sniper", t.sniper.count)] {
-        if count > 0 {
-            return Err(format!(
-                "traders.{kind}.count = {count}: {kind} traders arrive in M8"
-            ));
-        }
-    }
+    let mo = &t.momentum;
+    add(stream::MOMENTUM, mo.count, mo.latency, &|_| {
+        Box::new(MomentumTrader::new(mo, dt))
+    });
+    let sn = &t.sniper;
+    add(stream::SNIPER, sn.count, sn.latency, &|_| {
+        Box::new(Sniper::new(sn))
+    });
     Ok(ps)
 }
 
@@ -321,6 +326,8 @@ pub struct Simulation<'a> {
     env: EnvTracker,
     /// The MM's active window (warmup over, market open) has started.
     active: bool,
+    /// `V` this step (for the taker-edge statistics).
+    cur_v: f64,
 }
 
 impl<'a> Simulation<'a> {
@@ -355,7 +362,22 @@ impl<'a> Simulation<'a> {
             tracker: MmTracker::default(),
             env: EnvTracker::default(),
             active: false,
+            cur_v: 0.0,
         })
+    }
+
+    /// Add an extra exogenous trader (tests and external scenarios: a huge
+    /// market order, a scripted flow). It gets the next account, the given
+    /// latency, and is treated as an uninformed taker in the statistics.
+    pub fn add_trader(&mut self, trader: Box<dyn Trader>, latency: u64) {
+        let n = self.participants.len();
+        self.participants.push(Participant {
+            who: Who::Trader(trader),
+            kind: stream::EXTERNAL,
+            account: account_of(n),
+            latency: latency.max(1),
+            inbox: Vec::new(),
+        });
     }
 
     pub fn fundamental(&self) -> &Fundamental {
@@ -396,10 +418,23 @@ impl<'a> Simulation<'a> {
                         self.tracker.fill(step, mm_bought, price, qty);
                     }
                     if self.active {
-                        let informed = index_of(taker_account)
+                        let taker = match index_of(taker_account)
                             .and_then(|i| self.participants.get(i))
-                            .is_some_and(|p| p.kind == stream::INFORMED);
-                        self.env.trade(qty, mm_in, informed);
+                            .map(|p| p.kind)
+                        {
+                            _ if taker_account == mm => Taker::Mm,
+                            Some(stream::INFORMED) => Taker::Informed,
+                            Some(stream::MOMENTUM) => Taker::Momentum,
+                            Some(stream::SNIPER) => Taker::Sniper,
+                            _ => Taker::Other,
+                        };
+                        let edge = match taker_side {
+                            Side::Buy => self.cur_v - price as f64,
+                            Side::Sell => price as f64 - self.cur_v,
+                        };
+                        let fee =
+                            self.ledger.fees().taker_tenth_bps as f64 * price as f64 / 100_000.0;
+                        self.env.trade(qty, mm_in, taker, edge, fee);
                     }
                 }
                 Event::Accepted { account, .. }
@@ -470,6 +505,7 @@ impl<'a> Simulation<'a> {
         for t in 0..s.close_step {
             // 1. Fundamental.
             let v = self.fundamental.step(t, &mut self.fund_rng);
+            self.cur_v = v;
 
             // 2. Deliver.
             let mut tape = Vec::new();
@@ -560,16 +596,8 @@ impl<'a> Simulation<'a> {
             if can_quote && !flatten_at(&s, t) {
                 let ob = &self.cfg.base.obligation;
                 let own = self.engine.book().orders_of(mm_acct);
-                let best = |side: Side| {
-                    own.iter()
-                        .filter(move |o| o.side == side && o.qty >= ob.min_size_lots)
-                        .map(|o| o.price)
-                };
-                let spread = match (best(Side::Buy).max(), best(Side::Sell).min()) {
-                    (Some(b), Some(a)) => Some(a - b),
-                    _ => None,
-                };
-                self.tracker.presence(spread, ob.max_spread_ticks);
+                let quote = crate::metrics::two_sided_quote(&own, ob.min_size_lots);
+                self.tracker.presence(quote, ob);
             }
 
             let world = World {

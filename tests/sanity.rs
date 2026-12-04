@@ -63,3 +63,33 @@ fn toxic_with_only_informed_flow_naive_loses() {
         "miscalibrated: informed-only flow is not adverse (t = {t:.2})"
     );
 }
+
+/// M7 review: trending's drift sign is drawn per seed (±μ, 50/50) from the
+/// fundamental stream, so V's direction is balanced across tuning seeds and
+/// identical for every strategy on a seed.
+#[test]
+fn trending_drift_sign_is_drawn_per_seed() {
+    use yubi_mm::sim::fundamental::Fundamental;
+    use yubi_mm::sim::{derive_rng, stream};
+    let cfg = load("trending");
+    let mu_step = cfg.regime.fundamental.mu * cfg.base.sim.dt;
+    let signs: Vec<f64> = (0..50)
+        .map(|seed| {
+            let mut rng = derive_rng(seed, stream::FUNDAMENTAL);
+            let d = Fundamental::new(&cfg, &mut rng).drift_per_step();
+            assert!((d.abs() - mu_step).abs() < 1e-12);
+            d.signum()
+        })
+        .collect();
+    let up = signs.iter().filter(|&&s| s > 0.0).count();
+    // Binomial(50, ½): 15..=35 holds with probability > 0.998; the draw is
+    // deterministic, so this is a fixed check, not a flaky one.
+    assert!((15..=35).contains(&up), "{up}/50 up");
+    // Regimes without the flag keep μ as given.
+    let calm = load("calm");
+    let mut rng = derive_rng(0, stream::FUNDAMENTAL);
+    assert_eq!(
+        Fundamental::new(&calm, &mut rng).drift_per_step(),
+        calm.regime.fundamental.mu * calm.base.sim.dt
+    );
+}

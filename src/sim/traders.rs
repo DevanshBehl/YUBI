@@ -2,11 +2,13 @@
 //! a trader also sees a [`World`] (the fundamental `V`), and owns its own
 //! ChaCha8 stream (§4.2).
 //!
-//! Implemented at M4: `LiquidityProvider`, `NoiseTrader`, `InformedTrader`.
-//! `MomentumTrader` and `Sniper` arrive in M8.
+//! `LiquidityProvider`, `NoiseTrader`, `InformedTrader` (M4);
+//! `MomentumTrader` and `Sniper` (M8).
 
 use crate::agent::{Action, MarketView};
-use crate::config::{InformedConfig, LiquidityProviderConfig, NoiseConfig};
+use crate::config::{
+    InformedConfig, LiquidityProviderConfig, MomentumConfig, NoiseConfig, SniperConfig,
+};
 use crate::engine::{
     AccountId, Event, MarketStatus, OrderId, OrderRequest, Price, Qty, RequestId, Side, TimeInForce,
 };
@@ -272,6 +274,170 @@ impl Trader for InformedTrader {
     }
 }
 
+// ---------------------------------------------------------------------------
+
+/// Trend chaser (§4.3). Keeps an EWMA of the mark mid's per-step change
+/// (ticks/step, half-life `halflife_s`); when `|ewma| > threshold` and at least
+/// `cooldown_steps` have passed since its last order, it sends an IOC for
+/// `size` lots at the touch in the EWMA's direction. Uninformed: it never
+/// sees `V`, and it pays the taker fee like anyone else. Active in Open.
+pub struct MomentumTrader {
+    alpha: f64,
+    threshold: f64,
+    size: Qty,
+    cooldown: u64,
+    ewma: f64,
+    last_mid: Option<f64>,
+    last_trade_step: Option<u64>,
+    next: RequestId,
+}
+
+impl MomentumTrader {
+    pub fn new(c: &MomentumConfig, dt: f64) -> Self {
+        MomentumTrader {
+            alpha: 1.0 - 0.5f64.powf(dt / c.halflife_s),
+            threshold: c.threshold,
+            size: c.size,
+            cooldown: c.cooldown_steps,
+            ewma: 0.0,
+            last_mid: None,
+            last_trade_step: None,
+            next: 0,
+        }
+    }
+
+    pub fn signal(&self) -> f64 {
+        self.ewma
+    }
+}
+
+impl Trader for MomentumTrader {
+    fn kind(&self) -> &'static str {
+        "momentum"
+    }
+
+    fn on_step(&mut self, view: &MarketView, _w: &World, _ev: &[Event]) -> Vec<Action> {
+        if view.status != MarketStatus::Open {
+            self.last_mid = None;
+            return Vec::new();
+        }
+        let mid = view.mark_mid();
+        if let Some(m0) = self.last_mid {
+            self.ewma += self.alpha * ((mid - m0) - self.ewma);
+        }
+        self.last_mid = Some(mid);
+        let cooled = self
+            .last_trade_step
+            .is_none_or(|s| view.step >= s + self.cooldown);
+        if !cooled || self.ewma.abs() <= self.threshold {
+            return Vec::new();
+        }
+        let (side, price) = if self.ewma > 0.0 {
+            (Side::Buy, view.best_ask())
+        } else {
+            (Side::Sell, view.best_bid())
+        };
+        let Some(price) = price else {
+            return Vec::new();
+        };
+        self.last_trade_step = Some(view.step);
+        self.next += 1;
+        vec![Action::Place(
+            OrderRequest::limit(AccountId(0), side, price, self.size)
+                .tif(TimeInForce::Ioc)
+                .req(self.next),
+        )]
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+/// Adversarial stale-quote picker (§4.3). Low latency (≤ the MM's,
+/// validated). Sees `V`; on a step where `|V_t − V_{t−1}| > jump_threshold`
+/// it lifts every visible ask with `V − ask > min_edge + fee(ask)` and hits
+/// every visible bid with `bid − V > min_edge + fee(bid)` (**fee-aware**, like
+/// `InformedTrader`, M3 review), as one IOC per side, limit at the
+/// worst qualifying price, at most `max_size` lots. Active in Open.
+pub struct Sniper {
+    jump_threshold: f64,
+    min_edge: f64,
+    max_size: Qty,
+    last_v: Option<f64>,
+    next: RequestId,
+}
+
+impl Sniper {
+    pub fn new(c: &SniperConfig) -> Self {
+        Sniper {
+            jump_threshold: c.jump_threshold,
+            min_edge: c.min_edge,
+            max_size: c.max_size,
+            last_v: None,
+            next: 0,
+        }
+    }
+
+    /// The decision rule, separated for testing: `(side, limit, qty)` per
+    /// side with a qualifying quote. Assumes a jump was detected.
+    pub fn decide(
+        v: f64,
+        min_edge: f64,
+        max_size: Qty,
+        view: &MarketView,
+    ) -> Vec<(Side, Price, Qty)> {
+        let mut out = Vec::new();
+        let mut sweep = |side: Side, levels: &[crate::agent::BookLevel]| {
+            let (mut limit, mut qty) = (None, 0u128);
+            for l in levels {
+                let p = l.price as f64;
+                let edge = match side {
+                    Side::Buy => v - p,
+                    Side::Sell => p - v,
+                };
+                // Levels are best-first, so edges only shrink from here.
+                if edge <= min_edge + view.taker_fee_ticks(l.price) {
+                    break;
+                }
+                limit = Some(l.price);
+                qty += l.qty;
+            }
+            if let Some(px) = limit {
+                out.push((side, px, qty.min(u128::from(max_size)) as Qty));
+            }
+        };
+        sweep(Side::Buy, &view.asks);
+        sweep(Side::Sell, &view.bids);
+        out
+    }
+}
+
+impl Trader for Sniper {
+    fn kind(&self) -> &'static str {
+        "sniper"
+    }
+
+    fn on_step(&mut self, view: &MarketView, w: &World, _ev: &[Event]) -> Vec<Action> {
+        let jumped = self
+            .last_v
+            .is_some_and(|v0| (w.v - v0).abs() > self.jump_threshold);
+        self.last_v = Some(w.v);
+        if !jumped || view.status != MarketStatus::Open {
+            return Vec::new();
+        }
+        Self::decide(w.v, self.min_edge, self.max_size, view)
+            .into_iter()
+            .map(|(side, price, qty)| {
+                self.next += 1;
+                Action::Place(
+                    OrderRequest::limit(AccountId(0), side, price, qty)
+                        .tif(TimeInForce::Ioc)
+                        .req(self.next),
+                )
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +461,122 @@ mod tests {
             can_quote: false,
             flatten: false,
             kill_switch: false,
+        }
+    }
+
+    #[test]
+    fn sniper_is_fee_aware_and_sweeps_only_stale_levels() {
+        // V jumped to 10_010. Asks 10_000 (5), 10_006 (4), 10_009 (3); taker
+        // fee 2 bp ≈ 2.0 ticks/lot; min_edge 1 → needs V − ask > ~3.
+        let mut v = view(9_990, 10_000, 20);
+        v.asks = vec![
+            BookLevel {
+                price: 10_000,
+                qty: 5,
+            },
+            BookLevel {
+                price: 10_006,
+                qty: 4,
+            },
+            BookLevel {
+                price: 10_009,
+                qty: 3,
+            },
+        ];
+        assert_eq!(
+            Sniper::decide(10_010.0, 1.0, 100, &v),
+            vec![(Side::Buy, 10_006, 9)],
+            "10_009 has edge 1 < min_edge + fee"
+        );
+        // max_size caps the sweep.
+        assert_eq!(
+            Sniper::decide(10_010.0, 1.0, 6, &v),
+            vec![(Side::Buy, 10_006, 6)]
+        );
+        // Edge 4 at 10_006 vs 1 + 2.0012 fee: trades; with a 4 bp fee it does not.
+        let mut v4 = v.clone();
+        v4.taker_fee_tenth_bps = 40;
+        assert_eq!(
+            Sniper::decide(10_010.0, 1.0, 100, &v4),
+            vec![(Side::Buy, 10_000, 5)]
+        );
+        // Without fees the 10_009 level would still need edge > min_edge.
+        let mut v0 = v.clone();
+        v0.taker_fee_tenth_bps = 0;
+        assert_eq!(
+            Sniper::decide(10_010.0, 1.0, 100, &v0),
+            vec![(Side::Buy, 10_006, 9)]
+        );
+        // Down-jump: stale bids are hit.
+        assert_eq!(
+            Sniper::decide(9_980.0, 1.0, 100, &view(9_990, 10_000, 20)),
+            vec![(Side::Sell, 9_990, 5)]
+        );
+        // No stale quote, nothing to do.
+        assert!(Sniper::decide(9_995.0, 1.0, 100, &view(9_990, 10_000, 20)).is_empty());
+    }
+
+    #[test]
+    fn sniper_acts_only_on_jumps() {
+        let c = SniperConfig {
+            count: 1,
+            latency: 1,
+            jump_threshold: 3.0,
+            min_edge: 1.0,
+            max_size: 10,
+        };
+        let mut s = Sniper::new(&c);
+        let v = view(9_990, 10_000, 0);
+        let w = |x: f64| World {
+            v: x,
+            noise_buy_prob: 0.5,
+        };
+        assert!(
+            s.on_step(&v, &w(10_000.0), &[]).is_empty(),
+            "first step: no reference"
+        );
+        // A 2.9-tick move is not a jump even though the ask is stale by 2.9.
+        assert!(s.on_step(&v, &w(10_002.9), &[]).is_empty());
+        // A 3.1-tick move with V 6 above the ask is.
+        assert_eq!(s.on_step(&v, &w(10_006.0), &[]).len(), 1);
+    }
+
+    #[test]
+    fn momentum_follows_the_ewma_with_a_cooldown() {
+        let c = MomentumConfig {
+            count: 1,
+            latency: 1,
+            halflife_s: 0.1, // α = ½ per 0.1 s step
+            threshold: 0.3,
+            size: 2,
+            cooldown_steps: 3,
+        };
+        let mut m = MomentumTrader::new(&c, 0.1);
+        let w = World {
+            v: 0.0,
+            noise_buy_prob: 0.5,
+        };
+        let mut sent = Vec::new();
+        for step in 0..8u64 {
+            // Mid rises one tick per step.
+            let mut v = view(9_990 + step, 10_000 + step, 0);
+            v.step = step;
+            sent.push(m.on_step(&v, &w, &[]).len());
+        }
+        // ewma: 0, .5, .75, ...; first trade at step 1, then every 3 steps.
+        assert_eq!(sent, vec![0, 1, 0, 0, 1, 0, 0, 1]);
+        // Falling mid: sells at the bid.
+        let mut m = MomentumTrader::new(&c, 0.1);
+        let mut last = Vec::new();
+        // ewma after step 1 is −1: it sells at once (step 2 is cooling down).
+        for step in 0..2u64 {
+            let mut v = view(9_990 - 2 * step, 10_000 - 2 * step, 0);
+            v.step = step;
+            last = m.on_step(&v, &w, &[]);
+        }
+        match &last[..] {
+            [Action::Place(r)] => assert_eq!((r.side, r.price), (Side::Sell, Some(9_988))),
+            other => panic!("{other:?}"),
         }
     }
 

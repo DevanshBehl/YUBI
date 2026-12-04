@@ -32,15 +32,26 @@ use crate::config::BaseConfig;
 use crate::engine::{Event, MarketStatus, Qty, Side};
 use crate::estimators::{IntensityEstimator, SigmaEstimator, Source};
 
-/// `(r, δ)` from the A–S formulas.
+/// `(r, δ)` from the A–S formulas. `γ = 0` is the limit `γ → 0`: `r = s`
+/// (no skew) and `δ = 2/k`, since `(2/γ)·ln(1 + γ/k) → 2/k`.
 pub fn as_model(s: f64, q: i64, gamma: f64, sigma: f64, k: f64, tau: f64) -> (f64, f64) {
+    if gamma == 0.0 {
+        return (s, 2.0 / k);
+    }
     let var_tau = sigma * sigma * tau.max(0.0);
     let r = s - q as f64 * gamma * var_tau;
-    let delta = gamma * var_tau + (2.0 / gamma) * (1.0 + gamma / k).ln();
+    // ln_1p: `ln(1 + x)` loses precision for the small `γ/k` the tuner picks.
+    let delta = gamma * var_tau + (2.0 / gamma) * (gamma / k).ln_1p();
     (r, delta)
 }
 
+/// Inventory skew `∂r/∂q` in ticks per lot: `γ·σ²·τ`.
+pub fn skew_per_lot(gamma: f64, sigma: f64, tau: f64) -> f64 {
+    gamma * sigma * sigma * tau.max(0.0)
+}
+
 pub struct AvellanedaStoikov {
+    name: &'static str,
     gamma: f64,
     quote_size: Qty,
     min_spread: u64,
@@ -63,9 +74,19 @@ pub struct AvellanedaStoikov {
 
 impl AvellanedaStoikov {
     pub fn new(cfg: &BaseConfig) -> Self {
+        Self::with_gamma(cfg, "as", cfg.avellaneda.gamma)
+    }
+
+    /// `as_gamma0` (M7 review): the `γ → 0` limit, spread `2/k`, no skew.
+    pub fn gamma0(cfg: &BaseConfig) -> Self {
+        Self::with_gamma(cfg, "as_gamma0", 0.0)
+    }
+
+    pub fn with_gamma(cfg: &BaseConfig, name: &'static str, gamma: f64) -> Self {
         let s = &cfg.sim;
         AvellanedaStoikov {
-            gamma: cfg.avellaneda.gamma,
+            name,
+            gamma,
             quote_size: cfg.mm.quote_size,
             min_spread: cfg.mm.min_spread_ticks,
             max_spread: cfg
@@ -118,7 +139,7 @@ impl AvellanedaStoikov {
 
 impl Agent for AvellanedaStoikov {
     fn name(&self) -> &str {
-        "as"
+        self.name
     }
 
     fn on_step(&mut self, view: &MarketView, own_events: &[Event]) -> Vec<Action> {

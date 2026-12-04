@@ -114,7 +114,9 @@ proptest! {
         if let Some(a) = ba { prop_assert!(quote.bid < a, "bid crosses ask {a}: {quote:?}"); }
         if let Some(b) = bb { prop_assert!(quote.ask > b, "ask crosses bid {b}: {quote:?}"); }
         // Clamped without a touch shift: centred on r within one tick.
-        if bound && touch.is_none() {
+        // (Unless the window would sit below the 1-tick price floor: with
+        // extreme skews r can be negative, and the window saturates at 1.)
+        if bound && touch.is_none() && r - max_spread as f64 / 2.0 >= 1.0 {
             let centre = (quote.bid + quote.ask) as f64 / 2.0;
             prop_assert!((centre - r).abs() <= 0.5 + 1e-9, "centre {centre} vs r {r}");
         }
@@ -314,4 +316,21 @@ fn horizon_ends_at_the_flatten_window() {
     assert!((centre(flatten_start - 1) - 10_000.0).abs() <= 1.0);
     // Far from it the same inventory skews the quotes well below mid.
     assert!(centre(flatten_start - 1000) < 10_000.0 - 20.0);
+}
+
+proptest! {
+    /// `as_gamma0` is the `γ → 0` limit of the A–S formulas: no skew,
+    /// spread `2/k`.
+    #[test]
+    fn gamma0_is_the_small_gamma_limit(
+        q in -50i64..50,
+        sigma in 0.05f64..10.0,
+        k in 0.05f64..5.0,
+        tau in 0.0f64..600.0,
+    ) {
+        let (r0, d0) = as_model(10_000.0, q, 0.0, sigma, k, tau);
+        prop_assert_eq!((r0, d0), (10_000.0, 2.0 / k));
+        let (r, d) = as_model(10_000.0, q, 1e-12, sigma, k, tau);
+        prop_assert!((r - r0).abs() < 1e-4 && (d - d0).abs() < 1e-4, "{r} {d} vs {r0} {d0}");
+    }
 }

@@ -49,15 +49,15 @@ size = 3
 participation = 0.3
 
 [traders.momentum]
-count = 0                        # enabled in M8 (not implemented yet)
+count = 1                        # M8: trending, volatile, heldout_flash only
 latency = 1
 halflife_s = 5.0
-threshold = 0.3                  # ticks/step
+threshold = 0.04                 # |EWMA of mid change|, ticks/step (M8 calibration; drift in trending = 0.05)
 size = 2
 cooldown_steps = 20
 
 [traders.sniper]
-count = 0                        # enabled in M8 (not implemented yet)
+count = 1                        # M8: one sniper in every regime
 latency = 1                      # <= sim.mm_latency
 jump_threshold = 3.0             # ticks
 min_edge = 1.0                   # ticks

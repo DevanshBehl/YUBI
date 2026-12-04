@@ -67,6 +67,8 @@ pub struct MmTracker {
     obl_present: u64,
     obl_spread_sum: u64,
     obl_spread_n: u64,
+    /// Steps with an in-limit spread that failed only the comparable-size rule.
+    obl_size_fail: u64,
     /// Kill switch `(step, reason)`, if it tripped.
     pub kill: Option<(u64, &'static str)>,
 }
@@ -143,15 +145,18 @@ impl MmTracker {
         dd
     }
 
-    /// One obligation-measured step: the MM's own spread (both sides at least
-    /// `min_size_lots`), or `None` if a side is missing.
-    pub fn presence(&mut self, own_spread: Option<u64>, max_spread: u64) {
+    /// One obligation-measured step, given [`two_sided_quote`]'s result.
+    pub fn presence(&mut self, quote: Option<TwoSided>, ob: &crate::config::ObligationConfig) {
         self.obl_steps += 1;
-        if let Some(sp) = own_spread {
-            self.obl_spread_sum += sp;
+        if let Some(q) = quote {
+            self.obl_spread_sum += q.spread;
             self.obl_spread_n += 1;
-            if sp <= max_spread {
-                self.obl_present += 1;
+            if q.spread <= ob.max_spread_ticks {
+                if q.comparable(ob.min_size_ratio) {
+                    self.obl_present += 1;
+                } else {
+                    self.obl_size_fail += 1;
+                }
             }
         }
     }
@@ -263,6 +268,11 @@ impl MmTracker {
                 self.obl_spread_sum as f64 / self.obl_spread_n as f64
             },
             obligation_met: self.obl_steps > 0 && presence >= min_presence,
+            size_fail_pct: if self.obl_steps == 0 {
+                f64::NAN
+            } else {
+                100.0 * self.obl_size_fail as f64 / self.obl_steps as f64
+            },
             kill_step: self.kill.map(|k| k.0),
             kill_reason: self.kill.map(|k| k.1),
             agent,
@@ -286,6 +296,23 @@ pub struct EnvTracker {
     mm_lots: u64,
     taker_lots: u64,
     informed_taker_lots: u64,
+    momentum_taker_lots: u64,
+    sniper_taker_lots: u64,
+    /// Σ qty·(taker's edge at V before fees) over sniper fills.
+    sniper_edge_sum: f64,
+    sniper_fee_sum: f64,
+    /// Sniper fills where the MM was the maker.
+    mm_sniped_lots: u64,
+}
+
+/// Who took liquidity in a fill, for [`EnvTracker::trade`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taker {
+    Mm,
+    Informed,
+    Momentum,
+    Sniper,
+    Other,
 }
 
 impl EnvTracker {
@@ -306,15 +333,26 @@ impl EnvTracker {
         }
     }
 
-    /// One fill in the active window.
-    pub fn trade(&mut self, qty: u64, mm_involved: bool, informed_taker: bool) {
+    /// One fill in the active window. `edge_v`: the taker's gain per lot at
+    /// the current `V`, before fees; `fee`: the taker fee per lot (ticks).
+    pub fn trade(&mut self, qty: u64, mm_involved: bool, taker: Taker, edge_v: f64, fee: f64) {
         self.public_lots += qty;
         self.taker_lots += qty;
         if mm_involved {
             self.mm_lots += qty;
         }
-        if informed_taker {
-            self.informed_taker_lots += qty;
+        match taker {
+            Taker::Informed => self.informed_taker_lots += qty,
+            Taker::Momentum => self.momentum_taker_lots += qty,
+            Taker::Sniper => {
+                self.sniper_taker_lots += qty;
+                self.sniper_edge_sum += qty as f64 * edge_v;
+                self.sniper_fee_sum += qty as f64 * fee;
+                if mm_involved {
+                    self.mm_sniped_lots += qty;
+                }
+            }
+            Taker::Mm | Taker::Other => {}
         }
     }
 
@@ -344,6 +382,20 @@ impl EnvTracker {
             public_lots: self.public_lots,
             mm_share_pct: 100.0 * ratio(self.mm_lots, self.public_lots),
             informed_taker_pct: 100.0 * ratio(self.informed_taker_lots, self.taker_lots),
+            momentum_taker_pct: 100.0 * ratio(self.momentum_taker_lots, self.taker_lots),
+            sniper_taker_pct: 100.0 * ratio(self.sniper_taker_lots, self.taker_lots),
+            sniper_edge: if self.sniper_taker_lots == 0 {
+                f64::NAN
+            } else {
+                self.sniper_edge_sum / self.sniper_taker_lots as f64
+            },
+            sniper_net_edge: if self.sniper_taker_lots == 0 {
+                f64::NAN
+            } else {
+                (self.sniper_edge_sum - self.sniper_fee_sum) / self.sniper_taker_lots as f64
+            },
+            sniper_lots: self.sniper_taker_lots,
+            mm_sniped_lots: self.mm_sniped_lots,
             warmup_timeout,
         }
     }
@@ -358,6 +410,14 @@ pub struct EnvStats {
     pub public_lots: u64,
     pub mm_share_pct: f64,
     pub informed_taker_pct: f64,
+    pub momentum_taker_pct: f64,
+    pub sniper_taker_pct: f64,
+    /// Sniper's mean edge at V per lot at fill time, before / after its fee.
+    pub sniper_edge: f64,
+    pub sniper_net_edge: f64,
+    pub sniper_lots: u64,
+    /// Sniper lots taken from the MM's quotes.
+    pub mm_sniped_lots: u64,
     /// Warmup ended on `sim.warmup_max_steps` before enough public trades.
     pub warmup_timeout: bool,
 }
@@ -418,6 +478,8 @@ pub struct RunResult {
     /// §7.1: % of measured steps present; mean own spread when two-sided.
     pub presence_pct: f64,
     pub quoted_spread: f64,
+    /// % of measured steps lost only to the comparable-size rule.
+    pub size_fail_pct: f64,
     pub obligation_met: bool,
     pub kill_step: Option<u64>,
     pub kill_reason: Option<&'static str>,
@@ -452,13 +514,15 @@ pub fn csv_header(horizons: &[u64]) -> String {
     h.push_str(
         ",quotes,messages,gate_rejects,engine_rejects,warmup_dropped,first_quote_step,public_trades,v_close",
     );
-    h.push_str(",presence_pct,quoted_spread,obligation_met,kill_step,kill_reason");
+    h.push_str(",presence_pct,quoted_spread,size_fail_pct,obligation_met,kill_step,kill_reason");
     h.push_str(
         ",clamp_pct,src_prior_pct,src_public_pct,src_blend_pct,src_own_pct,sigma_hat,k_hat,a_hat",
     );
     h.push_str(
         ",warmup_timeout,env_spread_median,env_one_sided_pct,env_mid_v_abs,env_stale_pct,\
-         env_public_lots,env_mm_share_pct,env_informed_taker_pct",
+         env_public_lots,env_mm_share_pct,env_informed_taker_pct,env_momentum_taker_pct,\
+         env_sniper_taker_pct,env_sniper_edge,env_sniper_net_edge,env_sniper_lots,\
+         env_mm_sniped_lots",
     );
     h
 }
@@ -508,9 +572,10 @@ impl RunResult {
         );
         let _ = write!(
             s,
-            ",{},{},{},{},{}",
+            ",{},{},{},{},{},{}",
             f(r.presence_pct),
             f(r.quoted_spread),
+            f(r.size_fail_pct),
             u8::from(r.obligation_met),
             r.kill_step.map_or(String::new(), |x| x.to_string()),
             r.kill_reason.unwrap_or("")
@@ -531,7 +596,7 @@ impl RunResult {
         let e = &r.env;
         let _ = write!(
             s,
-            ",{},{},{},{},{},{},{},{}",
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             u8::from(e.warmup_timeout),
             f(e.spread_median),
             f(e.one_sided_pct),
@@ -539,8 +604,133 @@ impl RunResult {
             f(e.stale_pct),
             e.public_lots,
             f(e.mm_share_pct),
-            f(e.informed_taker_pct)
+            f(e.informed_taker_pct),
+            f(e.momentum_taker_pct),
+            f(e.sniper_taker_pct),
+            f(e.sniper_edge),
+            f(e.sniper_net_edge),
+            e.sniper_lots,
+            e.mm_sniped_lots
         );
         s
+    }
+}
+/// The MM's two-sided quote as the §7.1 obligation sees it: on each side,
+/// the best price among own orders of at least `min_size_lots`, and the total
+/// own quantity at that price.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TwoSided {
+    pub spread: u64,
+    pub bid_qty: u64,
+    pub ask_qty: u64,
+}
+
+impl TwoSided {
+    /// RTS 8 comparable size: `min >= ratio · max`.
+    pub fn comparable(&self, ratio: f64) -> bool {
+        let (lo, hi) = (
+            self.bid_qty.min(self.ask_qty),
+            self.bid_qty.max(self.ask_qty),
+        );
+        lo as f64 >= ratio * hi as f64
+    }
+}
+
+/// `None` if either side has no order of at least `min_size_lots`.
+pub fn two_sided_quote(
+    own: &[crate::engine::RestingOrder],
+    min_size_lots: u64,
+) -> Option<TwoSided> {
+    use crate::engine::Side;
+    let best = |side: Side| {
+        let px = own
+            .iter()
+            .filter(|o| o.side == side && o.qty >= min_size_lots)
+            .map(|o| o.price);
+        let px = if side == Side::Buy {
+            px.max()
+        } else {
+            px.min()
+        }?;
+        let qty = own
+            .iter()
+            .filter(|o| o.side == side && o.price == px)
+            .map(|o| o.qty)
+            .sum::<u64>();
+        Some((px, qty))
+    };
+    let ((b, bq), (a, aq)) = (best(Side::Buy)?, best(Side::Sell)?);
+    Some(TwoSided {
+        spread: a.saturating_sub(b),
+        bid_qty: bq,
+        ask_qty: aq,
+    })
+}
+
+#[cfg(test)]
+mod obligation_tests {
+    use super::*;
+    use crate::engine::{AccountId, OrderId, RestingOrder, Side};
+
+    fn o(id: u64, side: Side, price: u64, qty: u64) -> RestingOrder {
+        RestingOrder {
+            id: OrderId(id),
+            account: AccountId(1),
+            side,
+            price,
+            qty,
+            post_only: true,
+            rested_at_seq: id,
+        }
+    }
+
+    #[test]
+    fn comparable_size_is_min_over_max_at_best_price() {
+        let q = two_sided_quote(&[o(1, Side::Buy, 99, 5), o(2, Side::Sell, 102, 3)], 1).unwrap();
+        assert_eq!((q.spread, q.bid_qty, q.ask_qty), (3, 5, 3));
+        assert!(q.comparable(0.5)); // 3 >= 2.5
+        let q = two_sided_quote(&[o(1, Side::Buy, 99, 5), o(2, Side::Sell, 102, 2)], 1).unwrap();
+        assert!(!q.comparable(0.5)); // 2 < 2.5
+                                     // Exactly half passes.
+        let q = two_sided_quote(&[o(1, Side::Buy, 99, 4), o(2, Side::Sell, 102, 2)], 1).unwrap();
+        assert!(q.comparable(0.5));
+        // Sizes are aggregated at the best price only.
+        let q = two_sided_quote(
+            &[
+                o(1, Side::Buy, 99, 1),
+                o(3, Side::Buy, 99, 1),
+                o(4, Side::Buy, 98, 9),
+                o(2, Side::Sell, 102, 4),
+            ],
+            1,
+        )
+        .unwrap();
+        assert_eq!((q.bid_qty, q.ask_qty), (2, 4));
+        // One side missing.
+        assert_eq!(two_sided_quote(&[o(1, Side::Buy, 99, 5)], 1), None);
+    }
+
+    #[test]
+    fn size_failures_count_against_presence() {
+        let ob = crate::config::ObligationConfig {
+            min_presence: 0.5,
+            max_spread_ticks: 6,
+            min_size_lots: 1,
+            min_size_ratio: 0.5,
+            min_met_rate: 0.95,
+        };
+        let mut t = MmTracker::default();
+        let q = |b, a, sp| {
+            Some(TwoSided {
+                spread: sp,
+                bid_qty: b,
+                ask_qty: a,
+            })
+        };
+        t.presence(q(5, 5, 4), &ob); // present
+        t.presence(q(5, 1, 4), &ob); // size fail
+        t.presence(q(5, 5, 7), &ob); // spread fail
+        t.presence(None, &ob); // absent
+        assert_eq!((t.obl_steps, t.obl_present, t.obl_size_fail), (4, 1, 1));
     }
 }

@@ -170,6 +170,10 @@ pub struct ObligationConfig {
     pub min_presence: f64,
     pub max_spread_ticks: u64,
     pub min_size_lots: u64,
+    /// RTS 8 "comparable size" (M7 review): at each counted step,
+    /// `min(bid_size, ask_size) >= min_size_ratio · max(bid_size, ask_size)`,
+    /// sizes being the MM's total quantity at its best price on each side.
+    pub min_size_ratio: f64,
     /// The summary marks a strategy FAILING in a regime where fewer than this
     /// fraction of runs met the obligation.
     pub min_met_rate: f64,
@@ -355,7 +359,14 @@ pub struct FeeCase {
     pub taker_fee_bps: f64,
 }
 
-pub const STRATEGIES: &[&str] = &["naive_tuned", "naive", "as", "as_tox", "as_tox_logreg"];
+pub const STRATEGIES: &[&str] = &[
+    "naive_tuned",
+    "naive",
+    "as",
+    "as_gamma0",
+    "as_tox",
+    "as_tox_logreg",
+];
 
 // ---------------------------------------------------------------------------
 // Regime config
@@ -377,6 +388,11 @@ pub struct RegimeConfig {
 pub struct FundamentalConfig {
     /// Drift μ (ticks/s).
     pub mu: f64,
+    /// Draw the drift's sign per seed, ±|μ| 50/50, from the fundamental
+    /// stream (M7 review): a market-neutral evaluation must not depend on the
+    /// drift's direction. Default false (μ used as given).
+    #[serde(default)]
+    pub random_drift_sign: bool,
     /// Volatility σ (ticks/√s).
     pub sigma: f64,
     /// Jump intensity λ_j (jumps/s).
@@ -597,6 +613,7 @@ impl BaseConfig {
         let o = &self.obligation;
         p.unit("obligation.min_presence", o.min_presence);
         p.unit("obligation.min_met_rate", o.min_met_rate);
+        p.unit("obligation.min_size_ratio", o.min_size_ratio);
         p.req(
             o.max_spread_ticks >= 1,
             "obligation.max_spread_ticks must be >= 1",

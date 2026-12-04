@@ -348,6 +348,7 @@ fn metrics() -> Vec<Metric> {
         ("max DD@V", 0, |r| r.max_dd_v),
         ("presence %", 1, |r| r.presence_pct),
         ("own spread", 2, |r| r.quoted_spread),
+        ("size-fail %", 1, |r| r.size_fail_pct),
         ("clamp %", 1, |r| r.agent.clamp_pct),
     ]
 }
@@ -369,7 +370,14 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
     let _ = writeln!(o, "# Bench summary\n");
     let _ = writeln!(o, "- {}", base.session_header());
     for l in base.fee_header() {
-        let _ = writeln!(o, "- {l}");
+        // Only the fee cases this bench ran (`make run`: base only).
+        if inp
+            .fee_cases
+            .iter()
+            .any(|f| l.starts_with(&format!("fees[{f}]")))
+        {
+            let _ = writeln!(o, "- {l}");
+        }
     }
     let _ = writeln!(
         o,
@@ -406,10 +414,12 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
     let ob = &base.obligation;
     let _ = writeln!(
         o,
-        "- obligation (§7.1): both sides ≥ {} lot, own spread ≤ {} ticks, on ≥ {:.0}% of \
+        "- obligation (§7.1, MiFID II RTS 8 Art. 1): both sides ≥ {} lot, of comparable size \
+         (min ≥ {}·max at the best own prices), own spread ≤ {} ticks, on ≥ {:.0}% of \
          steps after warmup and before flatten; **FAILING** = fewer than {:.0}% of a \
          regime's runs met it, whatever the PnL; kills = runs where the kill switch tripped",
         ob.min_size_lots,
+        ob.min_size_ratio,
         ob.max_spread_ticks,
         100.0 * ob.min_presence,
         100.0 * ob.min_met_rate
@@ -688,8 +698,8 @@ pub fn tune_naive(
 // ---------------------------------------------------------------------------
 
 pub fn calibration_header() -> String {
-    "| regime | spread med | one-sided % | \\|mid−V\\| | naive share % | naive fills | informed taker % | stale % | naive PnL@V (t) | timeouts |\n\
-     |---|---|---|---|---|---|---|---|---|---|"
+    "| regime | spread med | one-sided % | \\|mid−V\\| | naive share % | naive fills | informed taker % | momentum taker % | sniper taker % | sniper edge / net | MM sniped lots | stale % | naive PnL@V (t) | timeouts |\n\
+     |---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
         .into()
 }
 
@@ -704,13 +714,36 @@ pub fn calibration_row(label: &str, cfg: &RunConfig, seeds: &[u64], threads: usi
     let quoted = rows.iter().filter(|r| r.first_quote_step.is_some()).count();
     let timeouts = rows.iter().filter(|r| r.env.warmup_timeout).count();
     format!(
-        "| {label} | {:.2} | {:.1} | {:.2} | {:.1} | {:.0} | {:.1} | {:.1} | {:.0} ± {:.0} ({:+.1}) | {timeouts}{} |",
+        "| {label} | {:.2} | {:.1} | {:.2} | {:.1} | {:.0} | {:.1} | {:.1} | {:.1} | {} | {:.1} | {:.1} | {:.0} ± {:.0} ({:+.1}) | {timeouts}{} |",
         m(&|r| r.env.spread_median),
         m(&|r| r.env.one_sided_pct),
         m(&|r| r.env.mid_v_abs),
         m(&|r| r.env.mm_share_pct),
         m(&|r| r.fills as f64),
         m(&|r| r.env.informed_taker_pct),
+        m(&|r| r.env.momentum_taker_pct),
+        m(&|r| r.env.sniper_taker_pct),
+        {
+            // Lot-weighted over runs (runs without sniper fills have no edge).
+            let lots: f64 = rows.iter().map(|r| r.env.sniper_lots as f64).sum();
+            if lots == 0.0 {
+                "–".to_string()
+            } else {
+                let w = |f: &dyn Fn(&RunResult) -> f64| {
+                    rows.iter()
+                        .filter(|r| r.env.sniper_lots > 0)
+                        .map(|r| f(r) * r.env.sniper_lots as f64)
+                        .sum::<f64>()
+                        / lots
+                };
+                format!(
+                    "{:.2} / {:.2}",
+                    w(&|r| r.env.sniper_edge),
+                    w(&|r| r.env.sniper_net_edge)
+                )
+            }
+        },
+        m(&|r| r.env.mm_sniped_lots as f64),
         m(&|r| r.env.stale_pct),
         pm,
         pse,

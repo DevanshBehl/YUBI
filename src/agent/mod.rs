@@ -143,8 +143,13 @@ pub fn build_strategy(
 ) -> Result<Box<dyn Agent>, String> {
     match name {
         "naive" => Ok(Box::new(naive::NaiveMM::new(cfg))),
-        "as" => match cfg.avellaneda.variant {
-            crate::config::AsVariant::As => Ok(Box::new(avellaneda::AvellanedaStoikov::new(cfg))),
+        "as" | "as_gamma0" => match cfg.avellaneda.variant {
+            crate::config::AsVariant::As if name == "as" => {
+                Ok(Box::new(avellaneda::AvellanedaStoikov::new(cfg)))
+            }
+            crate::config::AsVariant::As => {
+                Ok(Box::new(avellaneda::AvellanedaStoikov::gamma0(cfg)))
+            }
             other => Err(format!("avellaneda.variant {other:?} is not implemented")),
         },
         "naive_tuned" => Ok(Box::new(naive::NaiveMM::with_half_spread(

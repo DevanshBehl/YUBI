@@ -43,7 +43,8 @@ markout_horizons = [1, 10, 50]   # steps
 [obligation]                     # §7.1, every MM strategy; measured after warmup, before flatten
 min_presence = 0.50              # fraction of steps with both sides quoted (MiFID II RTS 8 Art. 1: 50%) ...
 max_spread_ticks = 6             # ... own spread <= 6 ticks (venue rule) ...
-min_size_lots = 1                # ... and >= 1 lot per side
+min_size_lots = 1                # ... and >= 1 lot per side ...
+min_size_ratio = 0.5             # ... of comparable size: min(bid, ask) >= 0.5·max(bid, ask) (RTS 8 Art. 1)
 min_met_rate = 0.95              # summary: FAILING in a regime if < 95% of runs meet it
 
 [mm]
@@ -59,8 +60,8 @@ tuned_half_spread = 2.5          # `naive_tuned`: frozen from `tune-naive` (lexi
 
 [avellaneda]
 variant = "as"                   # "as" (finite horizon) | "glft" (infinite horizon)
-gamma = 0.0001                   # risk aversion, 1/(tick·lot): global, frozen from `tune-as`
-gamma_grid = [0.0001, 0.0003, 0.001, 0.003, 0.01]   # `tune-as` grid, tuning seeds only
+gamma = 0.0003                   # risk aversion, 1/(tick·lot): global, frozen from `tune-as`
+gamma_grid = [0.00001, 0.0001, 0.0003, 0.001, 0.003, 0.01]   # `tune-as` grid, tuning seeds only; 1e-5 added by the pre-declared extension rule (M7 review)
 obligation_clamp = true          # clamp total spread to obligation.max_spread_ticks, centred on r
 
 [estimators]
@@ -100,7 +101,7 @@ vol_ratio = 0.5
 n_tune = 50                      # tuning seeds 0..50
 eval_seed_start = 1000           # held-out eval seeds 1000..1000+n_eval
 n_eval = 100                     # 100 eval seeds per regime
-strategies = ["naive_tuned", "naive", "as", "as_tox"]
+strategies = ["naive_tuned", "naive", "as", "as_gamma0", "as_tox"]
 baseline = "naive_tuned"         # paired comparisons are against this
 regimes = ["calm", "trending", "volatile", "toxic", "heldout_flash"]
 threads = 0                      # 0 = available_parallelism
