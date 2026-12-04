@@ -1,0 +1,46 @@
+# Lint, test, then the evaluator's MUST: a cold `make run` (image build from
+# scratch, pulls included, plus the default bench) in <= 180 s.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # actions pinned by commit SHA
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # rustup reads rust-toolchain.toml (1.98.0 + rustfmt + clippy).
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: test
+        run: make test
+
+      - name: Cold make run (<= 180 s)
+        run: |
+          # Fresh runner: no base images or build cache, so this is the cold path.
+          docker builder prune -af >/dev/null
+          start=$(date +%s%N)
+          make run
+          ms=$(( ($(date +%s%N) - start) / 1000000 ))
+          secs=$(printf '%d.%03d' $((ms / 1000)) $((ms % 1000)))
+          echo "cold make run: ${secs} s"
+          echo "### cold \`make run\`: ${secs} s (budget 180 s)" >> "$GITHUB_STEP_SUMMARY"
+          if (( ms > 180000 )); then
+            echo "::error::cold make run took ${secs} s > 180 s"
+            exit 1
+          fi

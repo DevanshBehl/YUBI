@@ -5,7 +5,7 @@
 //! checks every invariant after every command.
 
 use proptest::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use yubi_mm::engine::*;
 
 const REF: Price = 1_000;
@@ -126,6 +126,7 @@ struct Acct {
     filled: Qty,
     cancelled: Qty,
     expired: Qty,
+    reduced: Qty,
 }
 
 struct Harness {
@@ -136,6 +137,12 @@ struct Harness {
     acct: HashMap<OrderId, Acct>,
     rest_price: HashMap<OrderId, Price>,
     log: Vec<Vec<Event>>,
+    /// Client request ids issued so far, and dispositions seen per request id.
+    next_request: RequestId,
+    issued: Vec<RequestId>,
+    dispositions: HashMap<RequestId, usize>,
+    /// Order ids that had a terminal event (Cancelled, Expired, last fill).
+    dead: HashSet<OrderId>,
 }
 
 fn price_at(reference: Price, off: i64) -> Price {
@@ -151,6 +158,10 @@ impl Harness {
             acct: HashMap::new(),
             rest_price: HashMap::new(),
             log: Vec::new(),
+            next_request: 1_000,
+            issued: Vec::new(),
+            dispositions: HashMap::new(),
+            dead: HashSet::new(),
         };
         h.apply(Command::SetStatus(MarketStatus::Open));
         h
@@ -164,8 +175,11 @@ impl Harness {
         }
     }
 
-    fn to_command(&self, op: &Op) -> Command {
+    fn next_command(&mut self, op: &Op) -> Command {
         let r = self.engine.reference_price();
+        // Client-assigned, unique per Place/Replace.
+        self.next_request += 1;
+        let request_id = self.next_request;
         match *op {
             Op::Place {
                 acct,
@@ -180,6 +194,7 @@ impl Harness {
             } => {
                 let has_price = (kind == OrderKind::Limit) != flip_price;
                 Command::Place(OrderRequest {
+                    request_id,
                     account: AccountId(acct),
                     side,
                     kind,
@@ -209,6 +224,7 @@ impl Harness {
                 price_off,
                 qty,
             } => Command::Replace {
+                request_id,
                 account: AccountId(acct),
                 order_id: self.pick(pick),
                 price: price_at(r, price_off),
@@ -244,6 +260,23 @@ impl Harness {
             panic!("{e} after {cmd:?} -> {ev:?}");
         }
         assert!(!ev.is_empty(), "no event for {cmd:?}");
+
+        // Every Place/Replace gets exactly one disposition, carrying its
+        // request id; no event carries any other request id.
+        let request = match &cmd {
+            Command::Place(r) => Some(r.request_id),
+            Command::Replace { request_id, .. } => Some(*request_id),
+            _ => None,
+        };
+        let carried: Vec<RequestId> = ev.iter().filter_map(disposition_request).collect();
+        match request {
+            Some(rq) => {
+                assert_eq!(carried, vec![rq], "dispositions for request {rq}: {ev:?}");
+                self.issued.push(rq);
+                *self.dispositions.entry(rq).or_default() += 1;
+            }
+            None => assert!(carried.is_empty(), "{ev:?}"),
+        }
 
         match &cmd {
             Command::Place(req) => self.check_placement(
@@ -306,13 +339,17 @@ impl Harness {
             Command::ReduceQty { new_qty, .. } => match (&target, &ev[..]) {
                 (
                     Some(orig),
-                    [Event::Cancelled {
-                        reason: CancelReason::Reduced,
-                        qty,
+                    [Event::Reduced {
+                        order_id,
+                        removed_qty,
+                        new_qty: nq,
                         ..
                     }],
                 ) => {
-                    assert_eq!(*qty, orig.qty - new_qty);
+                    assert_eq!(*order_id, orig.id);
+                    assert_eq!(*nq, *new_qty);
+                    assert!(*new_qty > 0, "new_qty 0 must be rejected (use Cancel)");
+                    assert_eq!(*removed_qty, orig.qty - new_qty);
                     let now = self.engine.book().order(orig.id).expect("still resting");
                     assert_eq!(now.qty, *new_qty);
                     assert_eq!(now.rested_at_seq, orig.rested_at_seq);
@@ -449,6 +486,16 @@ impl Harness {
 
     fn record(&mut self, _cmd: Command, ev: Vec<Event>, new_qty: Qty) -> Vec<Event> {
         for e in &ev {
+            // Terminal events are final: once an order id was Cancelled,
+            // Expired or fully filled, no later event may reference it (a
+            // Rejected echoing it in reply to a later command is not a
+            // reference to a live order and is allowed).
+            for id in referenced(e) {
+                assert!(
+                    !self.dead.contains(&id),
+                    "{id:?} referenced after its terminal event: {e:?}"
+                );
+            }
             match *e {
                 Event::Accepted {
                     order_id,
@@ -459,6 +506,8 @@ impl Harness {
                     self.new_id(order_id, new_qty);
                     if resting_qty > 0 {
                         self.rest_price.insert(order_id, price.unwrap());
+                    } else {
+                        self.dead.insert(order_id);
                     }
                 }
                 Event::Fill {
@@ -468,25 +517,37 @@ impl Harness {
                     ..
                 } => {
                     self.new_id(taker_order_id, new_qty);
-                    self.acct.get_mut(&maker_order_id).unwrap().filled += qty;
+                    let m = self.acct.get_mut(&maker_order_id).unwrap();
+                    m.filled += qty;
+                    if m.placed == m.filled + m.cancelled + m.expired + m.reduced {
+                        self.dead.insert(maker_order_id);
+                    }
                     self.acct.get_mut(&taker_order_id).unwrap().filled += qty;
                 }
                 Event::Cancelled { order_id, qty, .. } => {
-                    self.acct.get_mut(&order_id).unwrap().cancelled += qty
+                    self.acct.get_mut(&order_id).unwrap().cancelled += qty;
+                    self.dead.insert(order_id);
                 }
+                Event::Reduced {
+                    order_id,
+                    removed_qty,
+                    ..
+                } => self.acct.get_mut(&order_id).unwrap().reduced += removed_qty,
                 Event::Expired { order_id, qty, .. } => {
                     self.new_id(order_id, new_qty);
                     self.acct.get_mut(&order_id).unwrap().expired += qty;
+                    self.dead.insert(order_id);
                 }
                 Event::Rejected { .. } | Event::StatusChanged { .. } => {}
             }
         }
-        // Per-order conservation: placed = filled + cancelled + expired + resting.
+        // Per-order conservation:
+        // placed = filled + cancelled + expired + reduced + resting.
         for (id, a) in &self.acct {
             let resting = self.engine.book().order(*id).map_or(0, |o| o.qty);
             assert_eq!(
                 a.placed,
-                a.filled + a.cancelled + a.expired + resting,
+                a.filled + a.cancelled + a.expired + a.reduced + resting,
                 "qty not conserved for {id:?}: {a:?}, resting {resting}"
             );
         }
@@ -512,13 +573,42 @@ impl Harness {
     }
 }
 
-fn run(ops: &[Op], compaction: Compaction) -> Vec<Vec<Event>> {
+/// The request id a disposition carries, if the event is one.
+fn disposition_request(e: &Event) -> Option<RequestId> {
+    match e {
+        Event::Accepted { request_id, .. } | Event::Expired { request_id, .. } => Some(*request_id),
+        Event::Rejected { request_id, .. } => *request_id,
+        _ => None,
+    }
+}
+
+/// Order ids an event refers to as a live order (Rejected only echoes ids).
+fn referenced(e: &Event) -> Vec<OrderId> {
+    match e {
+        Event::Accepted { order_id, .. }
+        | Event::Cancelled { order_id, .. }
+        | Event::Expired { order_id, .. }
+        | Event::Reduced { order_id, .. } => vec![*order_id],
+        Event::Fill {
+            maker_order_id,
+            taker_order_id,
+            ..
+        } => vec![*maker_order_id, *taker_order_id],
+        Event::Rejected { .. } | Event::StatusChanged { .. } => vec![],
+    }
+}
+
+fn harness(ops: &[Op], compaction: Compaction) -> Harness {
     let mut h = Harness::new(compaction);
     for op in ops {
-        let cmd = h.to_command(op);
+        let cmd = h.next_command(op);
         h.apply(cmd);
     }
-    h.log
+    h
+}
+
+fn run(ops: &[Op], compaction: Compaction) -> Vec<Vec<Event>> {
+    harness(ops, compaction).log
 }
 
 proptest! {
@@ -537,6 +627,20 @@ proptest! {
         let a = format!("{:?}", run(&ops, DEFAULT_COMPACTION));
         let b = format!("{:?}", run(&ops, DEFAULT_COMPACTION));
         prop_assert_eq!(a, b);
+    }
+
+    /// Every Place/Replace request gets exactly one disposition carrying its
+    /// request id, over the whole stream (the per-command check is in the
+    /// harness; this also catches a disposition arriving in a later command).
+    #[test]
+    fn every_request_gets_exactly_one_disposition(ops in ops()) {
+        let h = harness(&ops, DEFAULT_COMPACTION);
+        let all: Vec<RequestId> = h.log.iter().flatten().filter_map(disposition_request).collect();
+        prop_assert_eq!(all.len(), h.issued.len());
+        for rq in &h.issued {
+            prop_assert_eq!(h.dispositions.get(rq).copied(), Some(1), "request {}", rq);
+            prop_assert_eq!(all.iter().filter(|r| *r == rq).count(), 1);
+        }
     }
 
     /// B11: compaction is invisible: forced on and off give identical events.
@@ -569,6 +673,7 @@ fn generator_reaches_every_outcome() {
                 Event::Rejected { reason, .. } => format!("Rejected/{reason:?}"),
                 Event::Cancelled { reason, .. } => format!("Cancelled/{reason:?}"),
                 Event::Expired { reason, .. } => format!("Expired/{reason:?}"),
+                Event::Reduced { .. } => "Reduced".to_string(),
                 Event::Fill { .. } => "Fill".to_string(),
                 Event::StatusChanged { status } => format!("Status/{status:?}"),
             };
@@ -591,10 +696,10 @@ fn generator_reaches_every_outcome() {
         "Rejected/OutsideCollar",
         "Rejected/QuantityNotReduced",
         "Cancelled/UserRequested",
-        "Cancelled/Reduced",
+        "Reduced",
         "Cancelled/Replaced",
         "Cancelled/SelfTradeMaker",
-        "Cancelled/MarketClosed",
+        "Cancelled/SessionClosed",
         "Expired/Unfilled",
         "Expired/FokUnfillable",
         "Expired/SelfTradePrevented",
@@ -723,11 +828,7 @@ fn b7_reduce_keeps_priority() {
     });
     assert!(matches!(
         ev[..],
-        [Event::Cancelled {
-            reason: CancelReason::Reduced,
-            qty: 3,
-            ..
-        }]
+        [Event::Reduced { order_id, removed_qty: 3, new_qty: 2, .. }] if order_id == first
     ));
     let ev = t.place(OrderRequest::limit(AccountId(3), Side::Buy, 1002, 4));
     assert_eq!(fills(&ev), vec![(first, 1002, 2), (second, 1002, 2)]);
@@ -770,6 +871,7 @@ fn b7_invalid_replace_leaves_original() {
         (1001, 5, RejectReason::PostOnlyWouldCross),
     ] {
         let ev = t.cmd(Command::Replace {
+            request_id: 901,
             account: A,
             order_id: id,
             price,
@@ -781,6 +883,7 @@ fn b7_invalid_replace_leaves_original() {
     // Someone else's order is unknown to A.
     assert_eq!(
         reason(&t.cmd(Command::Replace {
+            request_id: 902,
             account: B,
             order_id: id,
             price: 998,
@@ -790,6 +893,7 @@ fn b7_invalid_replace_leaves_original() {
     );
     // A valid replace: cancel + new, new id, post-only kept.
     let ev = t.cmd(Command::Replace {
+        request_id: 903,
         account: A,
         order_id: id,
         price: 1000,
@@ -821,6 +925,7 @@ fn b7_replace_stp_is_checked_before_cancelling() {
     let bid = t.rest(A, Side::Buy, 999, 5);
     let _own_ask = t.rest(A, Side::Sell, 1001, 5);
     let ev = t.cmd(Command::Replace {
+        request_id: 904,
         account: A,
         order_id: bid,
         price: 1001,
@@ -1059,7 +1164,7 @@ fn session_phases() {
 
     let ev = t.cmd(Command::SetStatus(MarketStatus::Closed));
     assert!(
-        matches!(ev[0], Event::Cancelled { order_id, reason: CancelReason::MarketClosed, .. } if order_id == bid)
+        matches!(ev[0], Event::Cancelled { order_id, reason: CancelReason::SessionClosed, .. } if order_id == bid)
     );
     assert!(t.e.book().is_empty());
     assert_eq!(
@@ -1114,4 +1219,108 @@ fn commands_must_be_sequenced() {
         cmd: cmd.clone(),
     });
     e.apply(&SequencedCommand { seq: 5, cmd });
+}
+
+#[test]
+fn closing_cancels_asks_then_bids_best_price_first_then_fifo() {
+    let mut t = T::open();
+    // Rest in a scrambled order so neither id order nor insertion order matches.
+    let b_low = t.rest(A, Side::Buy, 995, 1);
+    let a_far = t.rest(B, Side::Sell, 1004, 1);
+    let b_best_2 = t.rest(B, Side::Buy, 998, 1);
+    let a_best_1 = t.rest(A, Side::Sell, 1001, 1);
+    let b_best_1 = {
+        // Older order at 998 placed after b_best_2? No: FIFO means b_best_2 first.
+        t.rest(A, Side::Buy, 998, 1)
+    };
+    let a_best_2 = t.rest(B, Side::Sell, 1001, 1);
+    let ev = t.cmd(Command::SetStatus(MarketStatus::Closed));
+    let order: Vec<OrderId> = ev
+        .iter()
+        .filter_map(|e| match e {
+            Event::Cancelled {
+                order_id,
+                reason: CancelReason::SessionClosed,
+                ..
+            } => Some(*order_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        vec![a_best_1, a_best_2, a_far, b_best_2, b_best_1, b_low],
+        "asks (best first, FIFO), then bids (best first, FIFO)"
+    );
+    assert!(matches!(
+        ev.last(),
+        Some(Event::StatusChanged {
+            status: MarketStatus::Closed
+        })
+    ));
+    assert!(t.e.book().is_empty());
+}
+
+#[test]
+fn request_id_is_echoed_on_every_disposition() {
+    let mut t = T::open();
+    let rq = |ev: &[Event]| {
+        ev.iter().rev().find_map(|e| match e {
+            Event::Accepted { request_id, .. } | Event::Expired { request_id, .. } => {
+                Some(Some(*request_id))
+            }
+            Event::Rejected { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+    };
+    // Accepted (rests).
+    let ev = t.place(OrderRequest::limit(A, Side::Sell, 1001, 2).req(11));
+    assert_eq!(rq(&ev), Some(Some(11)));
+    let ask = match ev.last() {
+        Some(Event::Accepted { order_id, .. }) => *order_id,
+        e => panic!("{e:?}"),
+    };
+    // Rejected (validation).
+    assert_eq!(
+        rq(&t.place(OrderRequest::limit(A, Side::Buy, 999, 0).req(12))),
+        Some(Some(12))
+    );
+    // Rejected (STP at first contact).
+    let ev = t.place(OrderRequest::limit(A, Side::Buy, 1001, 1).req(13));
+    assert_eq!(reason(&ev), Some(RejectReason::SelfTradePrevented));
+    assert_eq!(rq(&ev), Some(Some(13)));
+    // Accepted after a full fill, and Expired.
+    assert_eq!(
+        rq(&t.place(OrderRequest::market(B, Side::Buy, 1).req(14))),
+        Some(Some(14))
+    );
+    let ev = t.place(OrderRequest::market(B, Side::Sell, 5).req(15));
+    assert!(matches!(
+        ev.last(),
+        Some(Event::Expired { request_id: 15, .. })
+    ));
+    // Replace: rejected and accepted both echo; Cancel/ReduceQty carry none.
+    let ev = t.cmd(Command::Replace {
+        request_id: 16,
+        account: B,
+        order_id: ask,
+        price: 1002,
+        qty: 1,
+    });
+    assert_eq!(rq(&ev), Some(Some(16)));
+    let ev = t.cmd(Command::Replace {
+        request_id: 17,
+        account: A,
+        order_id: ask,
+        price: 1002,
+        qty: 1,
+    });
+    assert!(matches!(
+        ev.last(),
+        Some(Event::Accepted { request_id: 17, .. })
+    ));
+    let ev = t.cmd(Command::Cancel {
+        account: A,
+        order_id: ask,
+    });
+    assert_eq!(rq(&ev), Some(None));
 }

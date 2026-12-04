@@ -78,7 +78,7 @@ Use **ChaCha8Rng** everywhere. It is reproducible across platforms and versions,
 - **Price-time FIFO.** Trades execute at the **maker's price**. A partial fill keeps its queue position.
 - **Order types:** Limit with GTC/IOC/FOK (FOK uses a dry run before any mutation), Market (bounded by a collar and never rests), and the **post-only** flag, which is rejected if it would cross. Keep post-only: the market maker quotes post-only by default.
 - **STP**, account-based, with the taker's mode deciding the outcome. Default `CancelTaker`.
-- **Events:** `Accepted{resting_qty}`, `Rejected{reason}`, `Fill`, `Cancelled`, `Expired`. A placement emits zero or more `Fill`/`Cancelled` events, then exactly one disposition.
+- **Events:** `Accepted{resting_qty}`, `Rejected{reason}`, `Fill`, `Cancelled`, `Expired`, plus `Reduced` and `StatusChanged` (§3.4). A placement emits zero or more `Fill`/`Cancelled` events, then exactly one disposition.
 - `Engine::apply(SequencedCommand) -> Vec<Event>` is pure and deterministic: no clock, no randomness, no `HashMap` iteration in event paths.
 - **Market status** (`SetStatus`): `PreOpen → PostOnly → Open → Closed`. In `PreOpen` and `Closed`, placements are rejected with `MarketNotOpen` (cancels still work). In `PostOnly` every limit order is treated as post-only (a crossing one is rejected `PostOnlyWouldCross`) and market orders are rejected `MarketNotOpen`, so the book is seeded without trades. *(M1 review.)*
 - Reject reasons: drop the tick, lot, notional and market-id ones that are now impossible. Keep `MarketNotOpen`, `QuantityNotPositive`, `PriceRequired`, `PriceNotAllowed`, `PostOnlyRequiresLimit`, `PostOnlyWouldCross`, `SelfTradePrevented`, `UnknownOrder`, `OutsideCollar` and `NoReferencePrice`.
@@ -113,13 +113,15 @@ The generator MUST include `ReduceQty`, `Replace`, `SetStatus` and invalid ops. 
 - every command emits at least one event;
 - determinism: same commands give byte-identical events.
 
-### 3.4 Engine decisions made at M2 (not fixed above)
+### 3.4 Engine decisions made at M2 (not fixed above; amended at the M2 review)
 
 - **Dispositions.** `Rejected` means the request was invalid, or `CancelTaker` met the account's own order before any fill; nothing changed and **no id is consumed**, so ids are dense as well as increasing. `Expired` means a valid order's remainder was neither filled nor rested: IOC/market remainder (`Unfilled`), FOK dry-run failure (`FokUnfillable`), or STP after a fill or an own-maker cancel (`SelfTradePrevented`). A remainder stopped by STP never rests, because the own order at the touch would cross it.
-- **`ReduceQty`** emits `Cancelled { reason: Reduced, qty: removed }`, so per-order conservation (`placed = filled + cancelled + expired + resting`) holds with no extra event type. Added reject reason `QuantityNotReduced` (new qty ≥ current).
-- **`Replace`** keeps side, post-only and GTC (resting orders are always GTC). It validates the new order fully, **including an STP first-contact check**, before cancelling. If it takes liquidity, it uses `StpMode::CancelTaker`, since the maker's mode is not stored (B9).
+- **Request ids** *(M2 review)*. `Place` (in `OrderRequest`) and `Replace` carry a client-assigned `request_id: u64`. The engine does not interpret it; it is echoed on the request's single disposition: `Accepted`, `Expired`, or `Rejected` (including the STP first-contact reject). `Rejected` replying to `Cancel`/`ReduceQty` has `request_id: None`. Property: every `Place`/`Replace` gets **exactly one** disposition carrying its `request_id`.
+- **`ReduceQty`** *(M2 review)* emits a non-terminal `Reduced { order_id, removed_qty, new_qty }`. The order keeps resting with its queue position. `new_qty == 0` is `Rejected(QuantityNotPositive)`: use `Cancel` to remove an order. `new_qty ≥ current` is `Rejected(QuantityNotReduced)`. Per-order conservation: `placed = filled + cancelled + expired + reduced + resting`.
+- **Terminal events** *(M2 review)*. `Cancelled`, `Expired` and an order's last fill end its `order_id`, and a disposition ends a `request_id`. After that, no event references the id again (`Accepted`, `Fill`, `Cancelled`, `Expired`, `Reduced`). The only exception is a `Rejected` that echoes it in reply to a later command (e.g. `UnknownOrder`). This is property-tested.
+- **`Replace`** keeps side, post-only and GTC (resting orders are always GTC). It validates the new order fully, **including an STP first-contact check**, before cancelling. **Self-trade on `Replace` is always `CancelTaker`** *(confirmed at the M2 review)*: the maker's STP mode is not stored (B9), so the replacement has no mode of its own to inherit.
 - **Market orders**: `Gtc`/`Ioc` both mean immediate-or-cancel, `Fok` means fill-or-kill. The sweep bound `reference ± collar` is fixed at arrival.
-- **Status**: entering `Closed` cancels every resting order in id order (`Cancelled { reason: MarketClosed }`). Cancels and `ReduceQty` are accepted in every status.
+- **Status** *(M2 review)*: entering `Closed` cancels every resting order with `Cancelled { reason: SessionClosed }`, in a deterministic ladder order: **all asks, then all bids, each side best price first, FIFO within a level**. It walks the ordered `BTreeMap`s, with no `HashMap` iteration. Cancels and `ReduceQty` are accepted in every status.
 - **`SetStatus`** emits `StatusChanged`, so every command emits at least one event.
 - **Sequencing**: `apply` panics if `seq` is not strictly increasing. That is a simulator bug, not a market event.
 - **Unreachable reasons kept for the API**: `NoReferencePrice` (the reference is seeded, B8).
@@ -164,7 +166,8 @@ pub trait Agent {
     fn name(&self) -> &str;
     fn on_step(&mut self, view: &MarketView, own_events: &[Event]) -> Vec<Action>;
 }
-pub enum Action { Place(OrderRequest), Cancel(OrderId), ReduceQty(OrderId, Qty), Replace(OrderId, Price, Qty) }
+pub enum Action { Place(OrderRequest), Cancel(OrderId), ReduceQty(OrderId, Qty), Replace(OrderId, Price, Qty, RequestId) }
+// OrderRequest carries the client-assigned request_id (§3.4).
 ```
 
 ---
@@ -235,6 +238,12 @@ Features, all causal EWMAs:
 - **Reconciliation:** each account's cash and inventory equal a recomputation from that account's fill log.
 - Fees are never negative for takers.
 - **Fees are recomputed exactly from the fill log** (`Σ n·f` per account equals `fees_paid`, and the EXCHANGE account's cash equals the sum of all fees).
+
+**Ledger decisions made at M3:**
+- `EXCHANGE = AccountId(u32::MAX)` is reserved and never trades. A self-fill (maker = taker) is an invariant violation: engine STP makes it impossible, and booking one would charge the maker fee on both legs.
+- `mtm_x2(account, mid_x2)` takes `2·mid` from the caller, so the simulator decides what to do with a one-sided book. A float conversion exists only for reporting.
+- Two checks. `check_conservation()` is O(accounts): Σ cash = 0, Σ inventory = 0, and EXCHANGE cash = running Σ fees. The simulator runs it every step. `check_invariants()` adds full reconciliation of every account against the fill log, O(fills × accounts), and runs at session end and in tests.
+- All arithmetic is checked (`i128`/`i64`). An overflow panics, the B12 lesson.
 
 ---
 

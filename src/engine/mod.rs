@@ -57,6 +57,7 @@ impl Bound {
 /// A validated order ready to enter the book.
 #[derive(Debug, Clone, Copy)]
 struct Taker {
+    request_id: RequestId,
     account: AccountId,
     side: Side,
     kind: OrderKind,
@@ -133,11 +134,20 @@ impl Engine {
                 new_qty,
             } => self.reduce(*account, *order_id, *new_qty, &mut ev),
             Command::Replace {
+                request_id,
                 account,
                 order_id,
                 price,
                 qty,
-            } => self.replace(sc.seq, *account, *order_id, *price, *qty, &mut ev),
+            } => self.replace(
+                sc.seq,
+                *request_id,
+                *account,
+                *order_id,
+                *price,
+                *qty,
+                &mut ev,
+            ),
             Command::SetStatus(s) => self.set_status(*s, &mut ev),
         }
         debug_assert!(!ev.is_empty(), "every command emits an event");
@@ -185,6 +195,7 @@ impl Engine {
             }
         }
         Ok(Taker {
+            request_id: req.request_id,
             account: req.account,
             side: req.side,
             kind: req.kind,
@@ -245,6 +256,7 @@ impl Engine {
         match self.validate(req) {
             Ok(t) => self.execute(seq, t, ev),
             Err(reason) => ev.push(Event::Rejected {
+                request_id: Some(req.request_id),
                 account: req.account,
                 order_id: None,
                 reason,
@@ -257,6 +269,7 @@ impl Engine {
     fn execute(&mut self, seq: Seq, t: Taker, ev: &mut Vec<Event>) {
         let id = OrderId(self.next_id);
         let expired = |qty, reason| Event::Expired {
+            request_id: t.request_id,
             order_id: id,
             account: t.account,
             qty,
@@ -274,6 +287,7 @@ impl Engine {
         let bound = self.bound(&t);
         if self.stp_blocks_first_contact(&t, bound) {
             ev.push(Event::Rejected {
+                request_id: Some(t.request_id),
                 account: t.account,
                 order_id: None,
                 reason: RejectReason::SelfTradePrevented,
@@ -365,6 +379,7 @@ impl Engine {
 
     fn accepted(&self, id: OrderId, t: &Taker, resting_qty: Qty) -> Event {
         Event::Accepted {
+            request_id: t.request_id,
             order_id: id,
             account: t.account,
             side: t.side,
@@ -375,10 +390,16 @@ impl Engine {
     }
 
     /// The account's live order, or the reject event.
-    fn owned(&self, account: AccountId, id: OrderId) -> Result<RestingOrder, Event> {
+    fn owned(
+        &self,
+        request_id: Option<RequestId>,
+        account: AccountId,
+        id: OrderId,
+    ) -> Result<RestingOrder, Event> {
         match self.book.order(id) {
             Some(o) if o.account == account => Ok(o.clone()),
             _ => Err(Event::Rejected {
+                request_id,
                 account,
                 order_id: Some(id),
                 reason: RejectReason::UnknownOrder,
@@ -387,7 +408,7 @@ impl Engine {
     }
 
     fn cancel(&mut self, account: AccountId, id: OrderId, ev: &mut Vec<Event>) {
-        match self.owned(account, id) {
+        match self.owned(None, account, id) {
             Err(e) => ev.push(e),
             Ok(_) => {
                 let o = self.book.remove(id).expect("owned order is live");
@@ -403,11 +424,12 @@ impl Engine {
 
     fn reduce(&mut self, account: AccountId, id: OrderId, new_qty: Qty, ev: &mut Vec<Event>) {
         let reject = |reason| Event::Rejected {
+            request_id: None,
             account,
             order_id: Some(id),
             reason,
         };
-        let o = match self.owned(account, id) {
+        let o = match self.owned(None, account, id) {
             Err(e) => return ev.push(e),
             Ok(o) => o,
         };
@@ -418,28 +440,30 @@ impl Engine {
             return ev.push(reject(RejectReason::QuantityNotReduced));
         }
         self.book.reduce(id, new_qty);
-        ev.push(Event::Cancelled {
+        ev.push(Event::Reduced {
             order_id: id,
             account,
-            qty: o.qty - new_qty,
-            reason: CancelReason::Reduced,
+            removed_qty: o.qty - new_qty,
+            new_qty,
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replace(
         &mut self,
         seq: Seq,
+        request_id: RequestId,
         account: AccountId,
         id: OrderId,
         price: Price,
         qty: Qty,
         ev: &mut Vec<Event>,
     ) {
-        let o = match self.owned(account, id) {
+        let o = match self.owned(Some(request_id), account, id) {
             Err(e) => return ev.push(e),
             Ok(o) => o,
         };
-        let mut req = OrderRequest::limit(account, o.side, price, qty);
+        let mut req = OrderRequest::limit(account, o.side, price, qty).req(request_id);
         req.post_only = o.post_only;
         // Validate everything, including STP at first contact, BEFORE touching
         // the original. The original sits on the taker's own side, so removing
@@ -448,14 +472,18 @@ impl Engine {
             Ok(t) => t,
             Err(reason) => {
                 return ev.push(Event::Rejected {
+                    request_id: Some(request_id),
                     account,
                     order_id: Some(id),
                     reason,
                 })
             }
         };
+        // Self-trade on Replace = CancelTaker (spec §3.4): the maker's STP mode
+        // is not stored, so the replacement cannot inherit one.
         if !t.post_only && self.stp_blocks_first_contact(&t, self.bound(&t)) {
             return ev.push(Event::Rejected {
+                request_id: Some(request_id),
                 account,
                 order_id: Some(id),
                 reason: RejectReason::SelfTradePrevented,
@@ -473,13 +501,19 @@ impl Engine {
 
     fn set_status(&mut self, status: MarketStatus, ev: &mut Vec<Event>) {
         if status == MarketStatus::Closed && self.status != MarketStatus::Closed {
-            for id in self.book.all_ids() {
+            // Deterministic order from the ordered ladders (no HashMap walk):
+            // asks then bids, each best price first, then FIFO.
+            let ids: Vec<OrderId> = [Side::Sell, Side::Buy]
+                .into_iter()
+                .flat_map(|side| self.book.iter_priority(side).map(|o| o.id))
+                .collect();
+            for id in ids {
                 let o = self.book.remove(id).expect("listed order is live");
                 ev.push(Event::Cancelled {
                     order_id: id,
                     account: o.account,
                     qty: o.qty,
-                    reason: CancelReason::MarketClosed,
+                    reason: CancelReason::SessionClosed,
                 });
             }
         }

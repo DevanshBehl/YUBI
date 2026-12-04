@@ -163,13 +163,6 @@ impl Book {
         v
     }
 
-    /// Ids of all resting orders, sorted.
-    pub fn all_ids(&self) -> Vec<OrderId> {
-        let mut v: Vec<OrderId> = self.orders.keys().copied().collect();
-        v.sort();
-        v
-    }
-
     /// Would a `side` order at `price` cross the opposite best?
     pub fn would_cross(&self, side: Side, price: Price) -> bool {
         match side {

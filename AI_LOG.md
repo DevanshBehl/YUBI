@@ -53,3 +53,20 @@ the diagnosis and the fix (spec §11).
   mutants, fill-at-taker-price and LIFO queueing were already caught. A third
   (FOK overcounting) survives, but it is equivalent: the dry run stops once
   `fillable >= qty`, so it cannot change the result.
+
+## 4. Ledger charged the maker fee on both legs of a self-fill (M3)
+
+- **Generated:** `apply_fill` picked each leg's fee with
+  `if id == maker { maker_fee } else { taker_fee }`, applied once to the buyer
+  and once to the seller.
+- **Symptom:** found reading the code before the first test run. With
+  `maker == taker`, both legs match `id == maker`, so the account is charged the
+  maker fee twice and never the taker fee.
+- **Diagnosis:** the closure assumed the two parties differ. The engine's STP
+  makes self-fills impossible, but the ledger is a public API and the assumption
+  was silent.
+- **Fix:** `apply_fill` asserts `maker != taker` ("no self-fills (engine STP)"),
+  and a `should_panic` test covers it. The same pass found that
+  `check_invariants` (a full fill-log reconciliation, O(fills × accounts)) would
+  make a session quadratic if run every step, so an O(accounts)
+  `check_conservation` was split out for per-step use.

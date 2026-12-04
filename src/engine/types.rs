@@ -10,6 +10,10 @@ pub type Price = u64;
 pub type Qty = u64;
 /// Command sequence number, assigned by the caller, strictly increasing.
 pub type Seq = u64;
+/// Client-assigned id of a `Place`/`Replace` request, echoed on its
+/// disposition so the client can match an outcome to the request even when no
+/// order id was issued (`Rejected`). The engine does not interpret it.
+pub type RequestId = u64;
 
 /// Engine-assigned order id: strictly increasing and never reused (fixes
 /// Atlas B1/B2, where client ids could be reused and match stale tombstones).
@@ -81,6 +85,7 @@ pub enum MarketStatus {
 /// combinations are representable and get a [`RejectReason`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderRequest {
+    pub request_id: RequestId,
     pub account: AccountId,
     pub side: Side,
     pub kind: OrderKind,
@@ -92,9 +97,10 @@ pub struct OrderRequest {
 }
 
 impl OrderRequest {
-    /// GTC limit, not post-only, `CancelTaker`.
+    /// GTC limit, not post-only, `CancelTaker`, `request_id` 0 (see [`Self::req`]).
     pub fn limit(account: AccountId, side: Side, price: Price, qty: Qty) -> Self {
         OrderRequest {
+            request_id: 0,
             account,
             side,
             kind: OrderKind::Limit,
@@ -109,6 +115,7 @@ impl OrderRequest {
     /// Immediate-or-cancel market order, `CancelTaker`.
     pub fn market(account: AccountId, side: Side, qty: Qty) -> Self {
         OrderRequest {
+            request_id: 0,
             account,
             side,
             kind: OrderKind::Market,
@@ -118,6 +125,11 @@ impl OrderRequest {
             post_only: false,
             stp: StpMode::CancelTaker,
         }
+    }
+
+    pub fn req(mut self, request_id: RequestId) -> Self {
+        self.request_id = request_id;
+        self
     }
 
     pub fn post_only(mut self) -> Self {
@@ -143,7 +155,8 @@ pub enum Command {
         account: AccountId,
         order_id: OrderId,
     },
-    /// Decrease quantity in place, keeping queue priority (fixes B7).
+    /// Decrease quantity in place, keeping queue priority (fixes B7). To
+    /// remove an order entirely use `Cancel`; `new_qty == 0` is rejected.
     ReduceQty {
         account: AccountId,
         order_id: OrderId,
@@ -154,6 +167,7 @@ pub enum Command {
     /// original is cancelled; an invalid replacement leaves it untouched
     /// (fixes B7). A replacement that takes liquidity uses `StpMode::CancelTaker`.
     Replace {
+        request_id: RequestId,
         account: AccountId,
         order_id: OrderId,
         price: Price,
@@ -193,12 +207,11 @@ pub enum RejectReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CancelReason {
     UserRequested,
-    /// Quantity removed by `ReduceQty`; the order keeps resting.
-    Reduced,
     Replaced,
     /// Own resting order cancelled by the taker's `CancelMaker`/`CancelBoth`.
     SelfTradeMaker,
-    MarketClosed,
+    /// Entering `Closed` cancels every resting order.
+    SessionClosed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -222,16 +235,22 @@ pub struct FillId {
 
 /// Engine output. Each command emits at least one event:
 /// * `Place`: zero or more `Fill`/`Cancelled` (STP makers), then exactly one
-///   disposition: `Accepted`, `Rejected` or `Expired`;
+///   disposition carrying its `request_id`: `Accepted`, `Rejected` or `Expired`;
 /// * `Cancel`: `Cancelled` or `Rejected`;
-/// * `ReduceQty`: `Cancelled { reason: Reduced, qty: removed }` or `Rejected`;
+/// * `ReduceQty`: `Reduced` (non-terminal: the order keeps resting) or `Rejected`;
 /// * `Replace`: `Rejected`, or `Cancelled { reason: Replaced }` followed by the
 ///   events of the new order's placement;
-/// * `SetStatus`: `Cancelled { reason: MarketClosed }` for every resting order
-///   when entering `Closed`, then `StatusChanged`.
+/// * `SetStatus`: `Cancelled { reason: SessionClosed }` for every resting order
+///   when entering `Closed` (asks then bids, each best price first, then
+///   FIFO), then `StatusChanged`.
+///
+/// Terminal events: `Cancelled` and `Expired` end an order id (as does its last
+/// fill); a disposition ends a request id. After that, only a `Rejected` that
+/// echoes the id in response to a later command may mention it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Accepted {
+        request_id: RequestId,
         order_id: OrderId,
         account: AccountId,
         side: Side,
@@ -241,6 +260,8 @@ pub enum Event {
         resting_qty: Qty,
     },
     Rejected {
+        /// The `Place`/`Replace` request; `None` for `Cancel`/`ReduceQty`.
+        request_id: Option<RequestId>,
         account: AccountId,
         /// The order the command referred to (`Cancel`/`ReduceQty`/`Replace`).
         order_id: Option<OrderId>,
@@ -263,7 +284,16 @@ pub enum Event {
         qty: Qty,
         reason: CancelReason,
     },
+    /// Non-terminal: `removed_qty` taken off a resting order that keeps its
+    /// queue position with `new_qty` remaining.
+    Reduced {
+        order_id: OrderId,
+        account: AccountId,
+        removed_qty: Qty,
+        new_qty: Qty,
+    },
     Expired {
+        request_id: RequestId,
         order_id: OrderId,
         account: AccountId,
         qty: Qty,
