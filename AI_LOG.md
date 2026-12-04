@@ -33,3 +33,23 @@ the diagnosis and the fix (spec §11).
   cold build.
 - **Fix:** removed the directive. The no-cache `make run` went from 60 s to
   22 s, and the build log no longer mentions `dockerfile:1`.
+
+## 3. Engine property suite did not encode `Replace` atomicity (M2)
+
+- **Generated:** the per-command checker for `Replace` accepted any event list
+  that started with `Cancelled { reason: Replaced }` and ended in a valid
+  placement disposition, and `Rejected` counts as one.
+- **Symptom:** mutation testing. Deleting the engine's STP first-contact check
+  in `replace` (so the original is cancelled and the new order is then rejected
+  for self-trade) left all four property tests green. Only the hand-written
+  `b7_replace_stp_is_checked_before_cancelling` unit test failed.
+- **Diagnosis:** "a rejected Replace leaves the original untouched" was only
+  checked when the *first* event was `Rejected`. The B7 failure mode is
+  different: the original is cancelled and *then* the new order is rejected.
+  The property never forbade that sequence.
+- **Fix:** after `Cancelled { Replaced }`, the property now requires that the
+  new order's disposition is not `Rejected`. The same mutant now fails five
+  tests, including `invariants_hold_under_random_streams`. Of the other planted
+  mutants, fill-at-taker-price and LIFO queueing were already caught. A third
+  (FOK overcounting) survives, but it is equivalent: the dry run stops once
+  `fillable >= qty`, so it cannot change the result.

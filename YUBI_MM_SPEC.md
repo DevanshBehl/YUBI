@@ -113,6 +113,17 @@ The generator MUST include `ReduceQty`, `Replace`, `SetStatus` and invalid ops. 
 - every command emits at least one event;
 - determinism: same commands give byte-identical events.
 
+### 3.4 Engine decisions made at M2 (not fixed above)
+
+- **Dispositions.** `Rejected` means the request was invalid, or `CancelTaker` met the account's own order before any fill; nothing changed and **no id is consumed**, so ids are dense as well as increasing. `Expired` means a valid order's remainder was neither filled nor rested: IOC/market remainder (`Unfilled`), FOK dry-run failure (`FokUnfillable`), or STP after a fill or an own-maker cancel (`SelfTradePrevented`). A remainder stopped by STP never rests, because the own order at the touch would cross it.
+- **`ReduceQty`** emits `Cancelled { reason: Reduced, qty: removed }`, so per-order conservation (`placed = filled + cancelled + expired + resting`) holds with no extra event type. Added reject reason `QuantityNotReduced` (new qty ≥ current).
+- **`Replace`** keeps side, post-only and GTC (resting orders are always GTC). It validates the new order fully, **including an STP first-contact check**, before cancelling. If it takes liquidity, it uses `StpMode::CancelTaker`, since the maker's mode is not stored (B9).
+- **Market orders**: `Gtc`/`Ioc` both mean immediate-or-cancel, `Fok` means fill-or-kill. The sweep bound `reference ± collar` is fixed at arrival.
+- **Status**: entering `Closed` cancels every resting order in id order (`Cancelled { reason: MarketClosed }`). Cancels and `ReduceQty` are accepted in every status.
+- **`SetStatus`** emits `StatusChanged`, so every command emits at least one event.
+- **Sequencing**: `apply` panics if `seq` is not strictly increasing. That is a simulator bug, not a market event.
+- **Unreachable reasons kept for the API**: `NoReferencePrice` (the reference is seeded, B8).
+
 ---
 
 ## 4. Simulator

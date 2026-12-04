@@ -26,3 +26,8 @@ toml = { version = "=0.9.12", default-features = false, features = ["parse", "se
 opt-level = 3
 debug = false
 incremental = false
+
+# Dev-only (spec §2), pinned. Default features off: only the strategy and
+# runner core are used, which keeps the test build small.
+[dev-dependencies]
+proptest = { version = "=1.11.0", default-features = false, features = ["std"] }

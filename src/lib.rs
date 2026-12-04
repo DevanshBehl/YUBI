@@ -4,3 +4,4 @@
 //! Modules are added milestone by milestone (spec §12).
 
 pub mod config;
+pub mod engine;
