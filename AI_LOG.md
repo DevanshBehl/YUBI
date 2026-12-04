@@ -154,3 +154,28 @@ the diagnosis and the fix (spec §11).
   statistic: gross − net must equal the taker fee).
 - **Lesson:** a check that cannot fail is not a check, and that includes
   checks on tests.
+
+## 10. Toxicity score saturated and latched the kill switch (M9)
+
+- **What I generated:** every toxicity feature z-scored per step with an
+  online EWMA mean and variance, and `Agent::toxicity()` returning the
+  per-step score.
+- **Symptom:** in the first smoke run (toxic, seed 3), `as_tox` showed a
+  score of 1.0, a toxicity kill switch trip at step 660, 1 fill and 0%
+  presence. The same happened in volatile.
+- **Diagnosis**, from a per-25-step feature trace:
+  1. The own-markout level only changes when a fill matures. Per step, its
+     z-score variance decayed toward 0 between fills, so the next markout
+     gave an enormous z (unclipped). Pulling stopped fills and kept the
+     level frozen, so it fed on itself.
+  2. Even after clipping, the equal-weight score legitimately saturates in
+     ordinary 5-second flow bursts. The M6 kill trigger (> 0.95 for 50
+     steps) is too fast for a fast quoting signal.
+- **Fix** (before any tuning run, recorded in spec §5.5):
+  - the markout is z-scored per matured fill;
+  - every z is clipped at ±3;
+  - the kill switch reads a 30 s EWMA of the score.
+
+  The `[risk]` threshold and step count are unchanged. New unit tests pin
+  the threat direction and the markout sign, and 8/8 planted mutants of the
+  layer are caught.

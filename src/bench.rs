@@ -151,10 +151,18 @@ pub fn run_bench(plan: &Plan) -> Result<BenchOutput, String> {
 }
 
 /// Strategies from `bench.strategies` that exist yet, and those skipped.
-pub fn implemented_strategies(base: &BaseConfig) -> (Vec<String>, Vec<String>) {
+/// The strategies a bench runs (`full`: plus `bench.full_strategies`), split
+/// into implemented and not-yet-implemented.
+pub fn implemented_strategies(base: &BaseConfig, full: bool) -> (Vec<String>, Vec<String>) {
+    let extra: &[String] = if full {
+        &base.bench.full_strategies
+    } else {
+        &[]
+    };
     base.bench
         .strategies
         .iter()
+        .chain(extra)
         .cloned()
         .partition(|s| build_strategy(s, base).is_ok())
 }
@@ -350,6 +358,8 @@ fn metrics() -> Vec<Metric> {
         ("own spread", 2, |r| r.quoted_spread),
         ("size-fail %", 1, |r| r.size_fail_pct),
         ("clamp %", 1, |r| r.agent.clamp_pct),
+        ("pulled %", 1, |r| r.agent.pulled_pct),
+        ("tox score", 2, |r| r.agent.tox_score_mean),
     ]
 }
 
@@ -511,57 +521,85 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
                     o.push('\n');
                 }
             }
-            let others: Vec<&String> = inp.strategies.iter().filter(|s| *s != baseline).collect();
-            if others.is_empty() {
-                continue;
-            }
-            let _ = writeln!(
-                o,
-                "\nPaired vs `{baseline}` (same seed): Δ = strategy − baseline\n\n\
-                 | regime | strategy | ΔPnL@V | t | win rate | ΔPnL@mark | t | win rate |\n\
-                 |---|---|---|---|---|---|---|---|"
+            let mut bases: Vec<&String> = vec![baseline];
+            bases.extend(
+                base.bench
+                    .also_paired_vs
+                    .iter()
+                    .filter(|b| *b != baseline && inp.strategies.contains(b)),
             );
-            for c in &regimes {
-                let series = |st: &str, f: fn(&RunResult) -> f64| -> Vec<(u64, f64)> {
-                    rows.iter()
-                        .filter(|r| {
-                            r.id.fee_case == *fee
-                                && r.id.regime == c.regime.name
-                                && r.id.strategy == st
-                        })
-                        .map(|r| (r.id.seed, f(r)))
-                        .collect()
-                };
-                for st in &others {
-                    let g: Vec<&RunResult> = rows
-                        .iter()
-                        .filter(|r| {
-                            r.id.fee_case == *fee
-                                && r.id.regime == c.regime.name
-                                && r.id.strategy == **st
-                        })
-                        .collect();
-                    let label = if met_rate(&g) < ob.min_met_rate {
-                        format!("{st} **FAILING**")
-                    } else {
-                        st.to_string()
+            for base_st in bases {
+                let others: Vec<&String> = inp
+                    .strategies
+                    .iter()
+                    .filter(|s| {
+                        *s != base_st && (base_st == baseline || s.starts_with(base_st.as_str()))
+                    })
+                    .collect();
+                if others.is_empty() {
+                    continue;
+                }
+                let _ = writeln!(
+                    o,
+                    "\nPaired vs `{base_st}` (same seed): Δ = strategy − {base_st}; \
+                     Δadverse = change in the adverse-selection component; Δpresence in \
+                     percentage points\n\n\
+                     | regime | strategy | ΔPnL@V | t | win rate | ΔPnL@mark | t | win rate | Δadverse | t | Δpresence |\n\
+                     |---|---|---|---|---|---|---|---|---|---|---|"
+                );
+                for c in &regimes {
+                    let series = |st: &str, f: fn(&RunResult) -> f64| -> Vec<(u64, f64)> {
+                        rows.iter()
+                            .filter(|r| {
+                                r.id.fee_case == *fee
+                                    && r.id.regime == c.regime.name
+                                    && r.id.strategy == st
+                            })
+                            .map(|r| (r.id.seed, f(r)))
+                            .collect()
                     };
-                    let pv = paired(&series(st, |r| r.pnl_v), &series(baseline, |r| r.pnl_v));
-                    let pm = paired(
-                        &series(st, |r| r.pnl_mark),
-                        &series(baseline, |r| r.pnl_mark),
-                    );
-                    let _ = writeln!(
-                        o,
-                        "| {} | {label} | {} | {:+.2} | {:.0}% | {} | {:+.2} | {:.0}% |",
-                        c.regime.name,
-                        pv.diff.fmt(0),
-                        pv.t,
-                        100.0 * pv.win_rate,
-                        pm.diff.fmt(0),
-                        pm.t,
-                        100.0 * pm.win_rate
-                    );
+                    for st in &others {
+                        let g: Vec<&RunResult> = rows
+                            .iter()
+                            .filter(|r| {
+                                r.id.fee_case == *fee
+                                    && r.id.regime == c.regime.name
+                                    && r.id.strategy == **st
+                            })
+                            .collect();
+                        let label = if met_rate(&g) < ob.min_met_rate {
+                            format!("{st} **FAILING**")
+                        } else {
+                            st.to_string()
+                        };
+                        let pv = paired(&series(st, |r| r.pnl_v), &series(base_st, |r| r.pnl_v));
+                        let pm = paired(
+                            &series(st, |r| r.pnl_mark),
+                            &series(base_st, |r| r.pnl_mark),
+                        );
+                        let pa = paired(
+                            &series(st, |r| r.adverse_pnl),
+                            &series(base_st, |r| r.adverse_pnl),
+                        );
+                        let pp = paired(
+                            &series(st, |r| r.presence_pct),
+                            &series(base_st, |r| r.presence_pct),
+                        );
+                        let _ = writeln!(
+                            o,
+                            "| {} | {label} | {} | {:+.2} | {:.0}% | {} | {:+.2} | {:.0}% | {} | {:+.2} | {} |",
+                            c.regime.name,
+                            pv.diff.fmt(0),
+                            pv.t,
+                            100.0 * pv.win_rate,
+                            pm.diff.fmt(0),
+                            pm.t,
+                            100.0 * pm.win_rate,
+                            pa.diff.fmt(0),
+                            pa.t,
+                            pp.diff.fmt(1)
+                        );
+                    }
                 }
             }
         }
@@ -596,10 +634,37 @@ pub fn tune_global(
     threads: usize,
     set: impl Fn(&mut RunConfig, f64) + Sync,
 ) -> TuneResult {
+    let r = tune_points(configs, strategy, param, grid, seeds, threads, |c, x| {
+        set(c, *x)
+    });
+    TuneResult {
+        best: grid[r.best],
+        regimes_met: r.regimes_met,
+        table: r.table,
+    }
+}
+
+/// [`tune_global`] over arbitrary grid points (e.g. the toxicity layer's
+/// (α, κ, pull_threshold) product grid). Returns the chosen point's index.
+pub struct TunePoints {
+    pub best: usize,
+    pub regimes_met: (usize, usize),
+    pub table: String,
+}
+
+pub fn tune_points<P: std::fmt::Display + Sync>(
+    configs: &[RunConfig],
+    strategy: &str,
+    param: &str,
+    grid: &[P],
+    seeds: &[u64],
+    threads: usize,
+    set: impl Fn(&mut RunConfig, &P) + Sync,
+) -> TunePoints {
     let mut jobs = Vec::new();
     for c in configs {
         assert!(!c.regime.heldout, "tuning must not see the held-out regime");
-        for &x in grid {
+        for x in grid {
             let mut c = c.clone();
             set(&mut c, x);
             jobs.push(c);
@@ -641,7 +706,7 @@ pub fn tune_global(
         t.push_str("---|");
     }
     t.push_str("---|---|\n");
-    for (hi, &x) in grid.iter().enumerate() {
+    for (hi, x) in grid.iter().enumerate() {
         let chosen = if hi == best { " **(chosen)**" } else { "" };
         let _ = write!(t, "| {x}{chosen} |");
         for ri in 0..nr {
@@ -667,8 +732,8 @@ pub fn tune_global(
         let show = |x: Option<usize>| x.map_or("none".to_string(), |hi| grid[hi].to_string());
         let _ = writeln!(t, "| {} | {} | {} |", c.regime.name, show(un), show(con));
     }
-    TuneResult {
-        best: grid[best],
+    TunePoints {
+        best,
         regimes_met: (n_met(best), nr),
         table: t,
     }

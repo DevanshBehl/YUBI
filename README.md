@@ -11,6 +11,7 @@ make run-local  # same bench without Docker
 make validate   # load and validate every config
 cargo run --release -- tune-naive   # naive half-spread grid search (tuning seeds)
 cargo run --release -- tune-as      # A–S global gamma search (tuning seeds)
+cargo run --release -- tune-tox     # as_tox (alpha, kappa, pull_threshold) grid (tuning seeds)
 make bench-full                     # + fee cases -> out-full/, docs/RESULTS_FEES.md
 cargo run --release -- calibrate    # environment statistics, docs/CALIBRATION.md
 ```
@@ -126,6 +127,76 @@ What the decomposition shows:
   (binding 57% of the time) and the skew cut its exposure.
 - **`as_gamma0`'s trending loss** is almost all inventory PnL.
 
+### Toxicity layer (M9, spec §5.5)
+
+`as_tox` is A–S (γ frozen at 3e-4) plus four causal, online-z-scored
+features:
+- signed taker-flow imbalance;
+- top-of-book OFI;
+- own-fill markout at h = 10 against the **mid**;
+- short/long σ ratio.
+
+Per side, the threat score is the clamped equal-weight mean in the threat
+direction (aggressive buying threatens the ask). The layer:
+- widens the threatened side by α·score ticks;
+- leans r by κ·imbalance·σ̂;
+- sizes within the RTS 8 comparable-size rule;
+- pulls the threatened side above `pull_threshold`, for a 20-step cooldown.
+
+`as_tox_logreg` replaces the score with an online SGD logistic regression
+predicting P(markout₁₀ < 0).
+
+**Tuning:** the 27-point grid (α ∈ {0, 1, 2}, κ ∈ {0, 0.5, 1}, pull ∈ {0.6,
+0.8, never}) was declared in the spec before running and searched on tuning
+seeds only. It chose **α = 2 (grid edge, disclosed), κ = 0.5, pull 0.8**,
+which met the obligation in every tuning regime but only just (96–100% of
+runs).
+
+Eval seeds 1000–1099, base fees, paired on the same seed (from
+`make bench-full`; `make run` has `naive_tuned`, `as` and `as_tox`). A cell
+under Δadverse is the change in the adverse-selection component; positive
+means less adverse selection.
+
+**Does toxicity add value over A–S?** Δ = strategy − `as`:
+
+| regime | as_tox ΔPnL@V (t) | Δadverse | Δpresence (pp) | pulled % | as_tox_logreg ΔPnL@V (t) | Δadverse | Δpresence |
+|---|---|---|---|---|---|---|---|
+| calm | **−270 ± 51 (−10.4)** | −50 | −24.7 | 26.9 | **−330 ± 33 (−19.7)** | +125 | +4.2 |
+| trending | **−186 ± 113 (−3.3)** | −89 | −24.0 | 26.5 | +93 ± 84 (+2.2) | +241 | +4.3 |
+| volatile | +1655 ± 289 (+11.4), **FAILING** (93% met) | +2050 | −29.1 | 33.5 | +515 ± 259 (+3.9) | +1040 | −0.4 |
+| toxic | **+1182 ± 171 (+13.7)** | +1587 | −28.7 | 33.7 | **+1050 ± 140 (+14.9)** | +1528 | +2.9 |
+| heldout_flash | +137 ± 101 (+2.7) | +354 | −27.6 | 30.7 | +68 ± 71 (+1.9) | +463 | +4.5 |
+
+Against `naive_tuned`:
+
+| regime | as | as_tox | as_tox_logreg |
+|---|---|---|---|
+| calm | +284 (+6.1) | +15 (+0.3) | −46 (−1.0) |
+| trending | −270 (−0.8) | −455 (−1.3) | −177 (−0.5) |
+| volatile | +264 (+1.0) | +1919 (+6.7), FAILING | +779 (+2.8) |
+| toxic | +615 (+2.7) | +1798 (+7.7) | +1665 (+7.3) |
+| heldout_flash | +17 (+0.2) | +154 (+1.4) | +85 (+0.8) |
+
+Read honestly:
+- **Toxicity adds value where flow is toxic and costs where it isn't.** In
+  toxic (and held-out, t +2.7) `as_tox` cuts adverse selection by 60% and
+  beats `as` clearly. In calm and trending it loses money against `as`
+  (t −10.4, −3.3).
+- **Its presence cost is large:** about 25–29 points, from pulling 27–34% of
+  steps. In volatile that pushes it under the obligation in 7% of runs, so
+  it is **FAILING there despite the best PnL**.
+- **The calm loss is structural, not bad luck.** Online z-scoring measures
+  each feature against its own recent history, so the score fires about as
+  often in a quiet market as in a toxic one (pulled 27% in calm, 34% in
+  toxic).
+- **`as_tox_logreg` barely pulls** (0–1.7%). Its probability score averages
+  ≈ 0.5, so α = 2 widens it by about a tick on most steps. Its gains in
+  volatile and toxic, and its loss in calm, look like those of a wider A–S
+  rather than of selective prediction. That reading is a hypothesis this
+  bench does not separate (it would need an A–S + constant-widening
+  control).
+- Nothing was re-tuned after these numbers.
+
 ## Build timing (re-measured at the M2 review)
 
 "Cold" means both pinned base images removed (`docker rmi` by image id) and
@@ -153,6 +224,7 @@ has no remote); record the job-summary number here after the first push.*
 | **M6**: `make run`, no build cache | 73–86 s (three runs): crates.io index ≈ 36 s + downloads ≈ 10 s on this link, compile ≈ 20 s, bench ≈ 6.5 s |
 | **M7**: `make run`, no build cache, 3,000 sessions | 103 s: crates.io index ≈ 34 s + downloads/compile ≈ 46 s, bench 12.8 s on 12 threads (21–32 s when the laptop was loaded); bench alone on 2 vCPUs (`docker run --cpus=2`): **50.1 s** |
 | **M8**: `make run`, no build cache, 2,000 sessions, base fees | 81 s: crates.io index and downloads ≈ 47 s, compile ≈ 12 s after that, bench 8.3 s on 12 threads; bench alone on 2 vCPUs: **34.2 s**. `make bench-full` (with fee cases, 4,000 sessions): 37 s on 12 threads |
+| **M9**: `make run`, no build cache, 1,500 sessions (naive_tuned, as, as_tox), base fees | 37 s: crates.io ≈ 8 s, downloads/compile ≈ 14 s, bench 7.0 s on 12 threads; bench alone on 2 vCPUs: **26.6 s**. `make bench-full` (6 strategies × 2 fee cases, 6,000 sessions): 58.8 s on 12 threads |
 | **Fully cold `make run` (pull + build + run)** | **≈ 360–375 s** |
 
 On this link the rust pull alone exceeds the 3-minute budget; build+run uses
@@ -168,4 +240,7 @@ end-to-end sessions). M7: 88 tests in about 22 s, adding `strategy_props` (A–S
 formula properties, rounding/clamp, estimator causality at the estimator
 and agent level) with A–S added to the determinism and soak tests. M8: 104 tests in about 28 s,
 adding `adversarial.rs` (§11 scenarios) and unit tests for the momentum
-trader, the sniper, the comparable-size rule and the per-seed drift sign.
+trader, the sniper, the comparable-size rule and the per-seed drift sign. M9: 115 tests in about 41 s, adding
+`toxicity_props.rs` (feature, score and agent causality; exact obligation
+accounting under pulls; comparable size) and toxicity strategies in the
+determinism and soak tests.

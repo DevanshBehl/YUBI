@@ -175,14 +175,19 @@ impl Quoter {
     /// Desired `(price, size)` per side for a quote, honouring flatten mode
     /// (only the reducing side, sized to the inventory).
     pub fn want(view: &MarketView, q: Quote, size: Qty) -> [Option<(Price, Qty)>; 2] {
+        Self::want_sized(view, q, [size, size])
+    }
+
+    /// [`Quoter::want`] with a size per side `[bid, ask]` (toxicity layer).
+    pub fn want_sized(view: &MarketView, q: Quote, size: [Qty; 2]) -> [Option<(Price, Qty)>; 2] {
         let inv = view.inventory;
         if view.flatten {
             [
-                (inv < 0).then(|| (q.bid, size.min(inv.unsigned_abs()))),
-                (inv > 0).then(|| (q.ask, size.min(inv.unsigned_abs()))),
+                (inv < 0).then(|| (q.bid, size[0].min(inv.unsigned_abs()))),
+                (inv > 0).then(|| (q.ask, size[1].min(inv.unsigned_abs()))),
             ]
         } else {
-            [Some((q.bid, size)), Some((q.ask, size))]
+            [Some((q.bid, size[0])), Some((q.ask, size[1]))]
         }
     }
 

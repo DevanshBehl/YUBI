@@ -250,6 +250,60 @@ Features, all causal EWMAs:
 
 **Optional `tox_model = "logreg"`:** online SGD logistic regression that predicts `P(markout_h < 0)` from the same features, replacing the linear score. Off by default, and benchmarked as an ablation.
 
+#### M9 design *(M8 review; supersedes the paragraph above where they differ)*
+
+**Features** (`toxicity.rs`). All are causal, updated once per Open step from the MM's view and own events. Each is an EWMA with half-life `feature_halflife_s` (5 s) unless stated, then **online z-scored**: `z = (x − m)/s`, where `m` and `s²` are EWMAs (half-life `z_halflife_s`, 60 s) of the feature's past values, updated *after* `z` is computed, `s` floored at 1e-9, and `z = 0` until `z_warmup_steps` steps have been seen.
+
+| Feature | Raw value | Sign convention |
+|---|---|---|
+| flow imbalance | EWMA(signed taker lots) / EWMA(taker lots), in [−1, 1] | + = aggressive buying |
+| OFI | EWMA of Cont–Kukanov–Stoikov top-of-book order-flow imbalance `e_t` (from the previous step's best bid/ask price and size) | + = buying pressure |
+| own markout, per side | EWMA over matured own fills on that side (per-fill weight `markout_fill_weight`) of `±(mid_{t+h} − p)` per lot, h = `markout_horizon_steps` (10). Measured against the **mid**: the MM never sees `V` | − = picked off |
+| vol ratio | `σ_short/σ_long − 1`, EWMAs of `(Δmid)²` at half-lives `vol_short_halflife_s` (2 s) and `vol_long_halflife_s` (60 s) | + = volatility rising |
+
+**Threat side:** aggressive buying threatens the **ask** and aggressive selling threatens the **bid**. Per side, the threat-direction vector is:
+- ask: `x_ask = [+z_flow, +z_ofi, −z_markout_ask, +z_vol]`;
+- bid: `x_bid = [−z_flow, −z_ofi, −z_markout_bid, +z_vol]`.
+
+**Score (`as_tox`):** `score_side = clamp(mean(x_side), 0, 1)`. **Equal, fixed weights. No weight tuning.**
+
+**Score (`as_tox_logreg`):** `score_side = P(markout_h < 0 | x_side)`, from one online SGD logistic regression shared by both sides. It is trained on each own fill when its markout matures, using the `x_side` recorded at the fill. Learning rate `logreg_lr` and L2 `logreg_l2` are fixed in config, not tuned. It uses the same α, κ and `pull_threshold` as `as_tox`, chosen by the `as_tox` tuning below. A probability is not on the same scale as the z-score mean, and the report says so.
+
+**Actions** (on top of A–S, γ frozen at 3e-4), per side with its own score:
+- **widen** the threatened side by `α·score_side` ticks: model bid `r − δ/2 − α·score_bid`, model ask `r + δ/2 + α·score_ask`;
+- **lean:** `r ← r + κ·imbalance·σ̂`, with the raw flow imbalance;
+- **pull** a side when `score_side > pull_threshold`. It stays out for `cooldown_steps`, then re-enters, and is pulled again if the score is still high. Pulls count against presence (§7.1).
+- **size:** `quote_size·(1 − β·score_side)`, rounded, β = 0.5 fixed. It is then raised so the RTS 8 comparable-size rule holds between the two sides (`min ≥ min_size_ratio·max`) and each side has ≥ `min_size_lots`. The threatened side can only shrink as far as the rule allows.
+- **Obligation clamp:** as for A–S (§5.2), centred on the midpoint of the widened model quotes, so a clamped quote still moves away from the threat.
+- **Flatten mode:** no pulls or widening; reducing side only, as for A–S.
+- **Kill switch:** `Agent::toxicity()` is `max(score_bid, score_ask)`.
+
+**Changes found in smoke runs, before any tuning run** (the grid below was already declared):
+1. **Per-fill z-scoring of the own-markout feature** (`z_halflife_fills` 20, `z_warmup_fills` 10). The markout level only moves when a fill matures. A per-step z-score saw a piecewise-constant series whose variance collapsed toward 0 between fills, then turned the next markout into an arbitrarily large z. Pulling stops fills, which kept the level frozen, so the effect fed on itself.
+2. **Every z is clipped to ±`z_clip` (3).**
+3. **The kill switch reads a slow EWMA of the score** (`kill_score_halflife_s` = 30 s, 6 × the feature half-life), not the per-step score. With the M6 trigger (> 0.95 for 50 steps), ordinary 5-second flow bursts saturated the fast score and latched the kill switch in most toxic and volatile sessions (smoke seed 3: killed at step 660). The threshold and step count in `[risk]` are unchanged.
+
+A structural property of the design, not a defect: **online z-scoring removes level information.** Each feature is measured against its own recent history, so the score fires about as often in a quiet market as in a toxic one (smoke: calm pulled 29% of steps, toxic 35%).
+
+**Tuning (pre-declared before any run; tuning seeds 0–49, the four tuning regimes, base fees).** Only these three parameters, on this grid (27 points):
+- `alpha` ∈ {0, 1, 2} ticks;
+- `kappa` ∈ {0, 0.5, 1};
+- `pull_threshold` ∈ {0.6, 0.8, 1.0}, where 1.0 means never pull, since `score ≤ 1` and the test is strict.
+
+The objective is the same lexicographic one as the baselines (§8): most tuning regimes meeting the obligation, then the highest mean PnL@V. One global point is chosen and frozen in `[toxicity]`. There is no re-tuning after the eval bench, and no extension of this grid unless the optimum is on its edge. In that case the grid is reported as is and the boundary is disclosed, without extending it (unlike γ, no extension rule was declared for this layer).
+
+**Frozen** (`tune-tox`, 27 points, 36.9 s): **α = 2, κ = 0.5, pull_threshold = 0.8**.
+- The obligation is met in 4/4 tuning regimes, but with only 98 / 96 / 96% of runs in trending / volatile / toxic, just above the 95% bar.
+- **α is at its grid edge (2), disclosed and not extended.**
+- Mean PnL@V over the tuning regimes is +231, against −86 to −141 for the never-pull points.
+- Every point with `pull_threshold = 0.6` fails the obligation everywhere.
+
+**Reported:**
+- `as_tox` and `as_tox_logreg` paired against `as` (does toxicity add value over A–S?) and against `naive_tuned`;
+- the change in the **adverse-selection** component;
+- the presence cost (`pulled_pct`: % of quoting steps with a side pulled);
+- the held-out regime separately.
+
 ---
 
 ## 6. Ledger (`ledger.rs`, integer-only)
@@ -331,7 +385,7 @@ Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread 
 - quotes and messages sent; kill-switch trips;
 - **strategy decision latency p50/p99/max** from `std::time::Instant`. This is written to a separate file and is not part of deterministic output.
 
-**`bench`:** strategies `[naive_tuned, naive, as, as_gamma0, as_tox, (as_tox_logreg)]` × regimes × seeds, **base fee schedule only** in `make run` *(M7 review)*; `make bench-full` (`bench --full`) adds each `bench.fee_cases` entry *(M1 review)* and writes the fee-sensitivity summary to `docs/RESULTS_FEES.md`. The summary header prints each schedule's fee per lot in ticks at the reference price, so the fee scale is visible next to the spreads. MM metrics start at the MM's first quote (§4.1).
+**`bench`:** `make run` runs `bench.strategies` = `[naive_tuned, as, as_tox]` × regimes × seeds on the **base fee schedule only** *(M7 and M8 reviews)*. `make bench-full` (`bench --full`) adds `bench.full_strategies` = `[naive, as_gamma0, as_tox_logreg]` and each `bench.fee_cases` entry *(M1 review)*, and writes its summary to `docs/RESULTS_FEES.md`. Paired tables are against `bench.baseline` (`naive_tuned`) and against each `bench.also_paired_vs` entry (`as`, for the A–S variants), with ΔPnL, Δadverse (the adverse-selection component) and Δpresence. The summary header prints each schedule's fee per lot in ticks at the reference price, so the fee scale is visible next to the spreads. MM metrics start at the MM's first quote (§4.1).
 - Seeds `0..N_tune` are used for any manual tuning. Report on **disjoint seeds** `1000..1000+N_eval`, plus `heldout_flash`.
 - Parallelize runs with `std::thread::scope`, and collect results sorted by `(strategy, regime, seed)` so the output is deterministic.
 - **Statistics:** mean ± 95% CI (t-distribution) per metric. **Paired** difference vs `bench.baseline` on the same seed, with a paired t-statistic and win rate (ties count ½).

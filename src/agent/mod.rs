@@ -53,6 +53,10 @@ pub struct AgentReport {
     pub sigma_mean: f64,
     pub k_mean: f64,
     pub a_mean: f64,
+    /// Toxicity layer: % of quoting steps with a side pulled, and the mean
+    /// of the larger side score.
+    pub pulled_pct: f64,
+    pub tox_score_mean: f64,
 }
 
 impl Default for AgentReport {
@@ -63,6 +67,8 @@ impl Default for AgentReport {
             sigma_mean: f64::NAN,
             k_mean: f64::NAN,
             a_mean: f64::NAN,
+            pulled_pct: f64::NAN,
+            tox_score_mean: f64::NAN,
         }
     }
 }
@@ -143,6 +149,14 @@ pub fn build_strategy(
 ) -> Result<Box<dyn Agent>, String> {
     match name {
         "naive" => Ok(Box::new(naive::NaiveMM::new(cfg))),
+        "as_tox" => Ok(Box::new(avellaneda::AvellanedaStoikov::with_toxicity(
+            cfg,
+            crate::toxicity::ToxModel::Score,
+        ))),
+        "as_tox_logreg" => Ok(Box::new(avellaneda::AvellanedaStoikov::with_toxicity(
+            cfg,
+            crate::toxicity::ToxModel::Logreg,
+        ))),
         "as" | "as_gamma0" => match cfg.avellaneda.variant {
             crate::config::AsVariant::As if name == "as" => {
                 Ok(Box::new(avellaneda::AvellanedaStoikov::new(cfg)))

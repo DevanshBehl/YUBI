@@ -31,3 +31,30 @@ disclosures as they arise, so none is lost.
   informed share ≥ 20%) broke when snipers were added. It was restored by
   changing an environment parameter (θ 3.0 → 2.5), not by redefining the
   target.
+
+## Toxicity layer (M9) disclosures
+
+- **Design fixed before tuning.** The layer design, its equal weights and the
+  27-point tuning grid were written into spec §5.5 before any tuning run.
+  Three changes followed smoke runs on 3 sessions and came before the first
+  tuning run; none is a tuned value:
+  - per-fill z-scoring of the own-markout feature;
+  - clipping every z at ±3;
+  - the kill switch reading a 30 s EWMA of the score instead of the per-step
+    score.
+- **Tuning:** only α, κ and pull_threshold, on tuning seeds and the
+  pre-declared grid. The result is α = 2, κ = 0.5, pull = 0.8.
+  - **α is at its grid edge.** No extension rule was declared for this grid,
+    so it was not extended.
+  - The chosen point meets the obligation in the tuning regimes with
+    96–100% of runs: a thin margin.
+- **On eval seeds, `as_tox` FAILS the obligation in volatile** (93% of runs
+  met, under the 95% bar), so it is reported FAILING there even though its
+  PnL is the best in that regime. It was not re-tuned.
+- **`as_tox_logreg` reuses `as_tox`'s α, κ and pull_threshold**, with a
+  fixed learning rate and L2. Its score is a probability (mean ≈ 0.5), not a
+  clamped z-mean. So α = 2 widens it by ≈ 1 tick on most steps, and
+  pull_threshold = 0.8 almost never fires (0–1.7% of steps). Part of its
+  edge over `as` is likely that near-constant widening rather than
+  prediction. This was not separated out (it would need an "A–S + constant
+  widening" control).

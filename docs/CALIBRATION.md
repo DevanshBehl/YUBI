@@ -261,3 +261,6 @@ The pre-declared tunings were re-run on this environment (tuning seeds only):
   on 12 threads, 50.1 s on 2 vCPUs. M8 (`make run` = base fees only,
   4 strategies, 2,000 sessions): 8.3 s on 12 threads, 34.2 s on 2 vCPUs; the
   fee cases moved to `make bench-full` (4,000 sessions, 37 s on 12 threads).
+  M9 (`make run` = naive_tuned, as, as_tox; 1,500 sessions): 7.0 s on 12
+  threads, 26.6 s on 2 vCPUs; `make bench-full` (6 strategies × 2 fee cases,
+  6,000 sessions): 58.8 s on 12 threads.

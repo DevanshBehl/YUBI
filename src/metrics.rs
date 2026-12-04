@@ -516,7 +516,8 @@ pub fn csv_header(horizons: &[u64]) -> String {
     );
     h.push_str(",presence_pct,quoted_spread,size_fail_pct,obligation_met,kill_step,kill_reason");
     h.push_str(
-        ",clamp_pct,src_prior_pct,src_public_pct,src_blend_pct,src_own_pct,sigma_hat,k_hat,a_hat",
+        ",clamp_pct,src_prior_pct,src_public_pct,src_blend_pct,src_own_pct,sigma_hat,k_hat,a_hat,\
+         pulled_pct,tox_score",
     );
     h.push_str(
         ",warmup_timeout,env_spread_median,env_one_sided_pct,env_mid_v_abs,env_stale_pct,\
@@ -583,7 +584,7 @@ impl RunResult {
         let g = &r.agent;
         let _ = write!(
             s,
-            ",{},{},{},{},{},{},{},{}",
+            ",{},{},{},{},{},{},{},{},{},{}",
             f(g.clamp_pct),
             f(g.source_pct[0]),
             f(g.source_pct[1]),
@@ -591,7 +592,9 @@ impl RunResult {
             f(g.source_pct[3]),
             f(g.sigma_mean),
             f(g.k_mean),
-            f(g.a_mean)
+            f(g.a_mean),
+            f(g.pulled_pct),
+            f(g.tox_score_mean)
         );
         let e = &r.env;
         let _ = write!(

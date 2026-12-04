@@ -31,6 +31,26 @@ use super::{Action, Agent, AgentReport, MarketView};
 use crate::config::BaseConfig;
 use crate::engine::{Event, MarketStatus, Qty, Side};
 use crate::estimators::{IntensityEstimator, SigmaEstimator, Source};
+use crate::toxicity::{tox_sizes, ToxModel, Toxicity};
+
+/// The §5.5 toxicity layer's state and parameters inside an A–S agent.
+struct ToxLayer {
+    tox: Toxicity,
+    alpha: f64,
+    beta: f64,
+    kappa: f64,
+    pull_threshold: f64,
+    cooldown: u64,
+    size_ratio: f64,
+    min_lots: Qty,
+    /// A pulled side stays out while `step < pulled_until`.
+    pulled_until: [u64; 2],
+    pulled_steps: u64,
+    score_sum: f64,
+    /// Slow EWMA of each side's score: the kill switch's toxicity input.
+    slow: [f64; 2],
+    a_slow: f64,
+}
 
 /// `(r, δ)` from the A–S formulas. `γ = 0` is the limit `γ → 0`: `r = s`
 /// (no skew) and `δ = 2/k`, since `(2/γ)·ln(1 + γ/k) → 2/k`.
@@ -63,6 +83,7 @@ pub struct AvellanedaStoikov {
     quoter: Quoter,
     /// Own best quote prices resting into the next step's deliveries.
     prev_quotes: (Option<u64>, Option<u64>),
+    tox: Option<ToxLayer>,
     // Report.
     quoting_steps: u64,
     clamp_steps: u64,
@@ -99,6 +120,7 @@ impl AvellanedaStoikov {
             intensity: IntensityEstimator::new(&cfg.estimators, s.dt),
             quoter: Quoter::new(cfg.mm.requote_size_threshold),
             prev_quotes: (None, None),
+            tox: None,
             quoting_steps: 0,
             clamp_steps: 0,
             sources: [0; 4],
@@ -106,6 +128,43 @@ impl AvellanedaStoikov {
             k_sum: 0.0,
             a_sum: 0.0,
         }
+    }
+
+    /// `as_tox` / `as_tox_logreg` (§5.5): A–S at the frozen γ plus the
+    /// toxicity layer.
+    pub fn with_toxicity(cfg: &BaseConfig, model: ToxModel) -> Self {
+        let name = match model {
+            ToxModel::Score => "as_tox",
+            ToxModel::Logreg => "as_tox_logreg",
+        };
+        let mut a = Self::with_gamma(cfg, name, cfg.avellaneda.gamma);
+        let t = &cfg.toxicity;
+        a.tox = Some(ToxLayer {
+            tox: Toxicity::new(t, cfg.sim.dt, model),
+            alpha: t.alpha,
+            beta: t.beta,
+            kappa: t.kappa,
+            pull_threshold: t.pull_threshold,
+            cooldown: t.cooldown_steps,
+            size_ratio: cfg.obligation.min_size_ratio,
+            min_lots: cfg.obligation.min_size_lots,
+            pulled_until: [0; 2],
+            pulled_steps: 0,
+            score_sum: 0.0,
+            slow: [0.0; 2],
+            a_slow: 1.0 - 0.5f64.powf(cfg.sim.dt / t.kill_score_halflife_s),
+        });
+        a
+    }
+
+    /// The toxicity layer's current features and scores `[bid, ask]`.
+    pub fn toxicity_state(&self) -> Option<(crate::toxicity::Features, [f64; 2])> {
+        self.tox.as_ref().map(|l| {
+            (
+                l.tox.features(),
+                [l.tox.score(Side::Buy), l.tox.score(Side::Sell)],
+            )
+        })
     }
 
     /// Feed the estimators (from Open, warmup included).
@@ -129,6 +188,12 @@ impl AvellanedaStoikov {
             .collect();
         self.intensity
             .observe(&trades, self.prev_quotes, &fills, mid);
+        if let Some(l) = &mut self.tox {
+            l.tox.observe(view, own_events);
+            for (i, side) in [Side::Buy, Side::Sell].into_iter().enumerate() {
+                l.slow[i] += l.a_slow * (l.tox.score(side) - l.slow[i]);
+            }
+        }
     }
 
     /// Current `(σ̂, k̂)`.
@@ -159,12 +224,35 @@ impl Agent for AvellanedaStoikov {
         let est = self.intensity.estimate();
         let tau = self.flatten_start.saturating_sub(view.step) as f64 * self.dt;
         let s = view.mark_mid();
-        let (r, delta) = as_model(s, view.inventory, self.gamma, sigma, est.k, tau);
-        let model = (r - delta / 2.0, r + delta / 2.0);
+        let (mut r, delta) = as_model(s, view.inventory, self.gamma, sigma, est.k, tau);
+        let mut model = (r - delta / 2.0, r + delta / 2.0);
+        // Toxicity layer (§5.5): lean, widen the threatened side, size, pull.
+        // Not in flatten mode, where only reducing matters.
+        let mut sizes = [self.quote_size; 2];
+        let mut pulled = [false; 2];
+        if let Some(l) = self.tox.as_mut().filter(|_| !view.flatten) {
+            let sc = [l.tox.score(Side::Buy), l.tox.score(Side::Sell)];
+            let lean = l.kappa * l.tox.features().flow_imbalance * sigma;
+            r += lean;
+            model = (
+                r - delta / 2.0 - l.alpha * sc[0],
+                r + delta / 2.0 + l.alpha * sc[1],
+            );
+            sizes = tox_sizes(self.quote_size, l.beta, sc, l.size_ratio, l.min_lots);
+            for i in 0..2 {
+                if view.step >= l.pulled_until[i] && sc[i] > l.pull_threshold {
+                    l.pulled_until[i] = view.step + l.cooldown.max(1);
+                }
+                pulled[i] = view.step < l.pulled_until[i];
+            }
+            l.pulled_steps += u64::from(pulled[0] || pulled[1]);
+            l.score_sum += sc[0].max(sc[1]);
+        }
+        let centre = (model.0 + model.1) / 2.0;
         let (q, bound) = match self.max_spread {
             Some(max) => clamp_to_obligation(
                 model,
-                r,
+                centre,
                 self.min_spread,
                 max,
                 view.best_bid(),
@@ -187,8 +275,20 @@ impl Agent for AvellanedaStoikov {
         self.sigma_sum += sigma;
         self.k_sum += est.k;
         self.a_sum += est.a;
-        let want = Quoter::want(view, q, self.quote_size);
+        let mut want = Quoter::want_sized(view, q, sizes);
+        for i in 0..2 {
+            if pulled[i] {
+                want[i] = None;
+            }
+        }
         self.quoter.sync(view, want)
+    }
+
+    /// The kill switch reads a slow EWMA of the side scores (half-life
+    /// `toxicity.kill_score_halflife_s`): the per-step score is a fast quoting
+    /// signal and saturates in ordinary flow bursts (M9 finding).
+    fn toxicity(&self) -> Option<f64> {
+        self.tox.as_ref().map(|l| l.slow[0].max(l.slow[1]))
     }
 
     fn report(&self) -> AgentReport {
@@ -203,6 +303,8 @@ impl Agent for AvellanedaStoikov {
             sigma_mean: self.sigma_sum / n,
             k_mean: self.k_sum / n,
             a_mean: self.a_sum / n,
+            pulled_pct: self.tox.as_ref().map_or(f64::NAN, |l| pct(l.pulled_steps)),
+            tox_score_mean: self.tox.as_ref().map_or(f64::NAN, |l| l.score_sum / n),
         }
     }
 }

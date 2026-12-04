@@ -298,17 +298,6 @@ pub enum ToxModel {
     Logreg,
 }
 
-/// Linear-score weights over standardised features (§5.5).
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct ToxWeights {
-    pub bias: f64,
-    pub flow_imbalance: f64,
-    pub ofi: f64,
-    pub markout: f64,
-    pub vol_ratio: f64,
-}
-
 /// Toxicity layer (§5.5). Enabled per strategy (`as_tox`, `as_tox_logreg`).
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -317,7 +306,20 @@ pub struct ToxicityConfig {
     pub markout_horizon_steps: u64,
     pub vol_short_halflife_s: f64,
     pub vol_long_halflife_s: f64,
-    pub weights: ToxWeights,
+    /// Half-life of the online z-score's mean and variance (M9).
+    pub z_halflife_s: f64,
+    /// z = 0 until this many steps have been seen.
+    pub z_warmup_steps: u64,
+    /// Per-fill EWMA weight of the own-markout feature.
+    pub markout_fill_weight: f64,
+    /// The own-markout feature is z-scored per matured fill (half-life in
+    /// fills), with z = 0 for the first `z_warmup_fills` fills per side.
+    pub z_halflife_fills: f64,
+    pub z_warmup_fills: u64,
+    /// Every z is clipped to ±z_clip.
+    pub z_clip: f64,
+    /// Half-life of the slow score EWMA the kill switch reads.
+    pub kill_score_halflife_s: f64,
     /// Spread multiplier `1 + alpha·score`.
     pub alpha: f64,
     /// Size multiplier `1 - beta·score`.
@@ -328,6 +330,10 @@ pub struct ToxicityConfig {
     pub cooldown_steps: u64,
     pub logreg_lr: f64,
     pub logreg_l2: f64,
+    /// `tune-tox` grids (pre-declared in spec §5.5 before any run).
+    pub alpha_grid: Vec<f64>,
+    pub kappa_grid: Vec<f64>,
+    pub pull_grid: Vec<f64>,
 }
 
 /// Benchmark harness (§8).
@@ -340,8 +346,13 @@ pub struct BenchConfig {
     pub eval_seed_start: u64,
     pub n_eval: u64,
     pub strategies: Vec<String>,
+    /// Added to `strategies` by `bench --full` (`make bench-full`), M8 review.
+    pub full_strategies: Vec<String>,
     /// Strategy every other one is compared against, paired by seed.
     pub baseline: String,
+    /// Further paired comparisons, each against this strategy (M8 review:
+    /// "does toxicity add value over A–S?").
+    pub also_paired_vs: Vec<String>,
     /// Regime names, resolved to `configs/regimes/<name>.toml`.
     pub regimes: Vec<String>,
     /// Worker threads; 0 = `available_parallelism`.
@@ -723,14 +734,26 @@ impl BaseConfig {
             t.markout_horizon_steps >= 1,
             "toxicity.markout_horizon_steps must be >= 1",
         );
-        for (name, w) in [
-            ("bias", t.weights.bias),
-            ("flow_imbalance", t.weights.flow_imbalance),
-            ("ofi", t.weights.ofi),
-            ("markout", t.weights.markout),
-            ("vol_ratio", t.weights.vol_ratio),
+        p.pos("toxicity.z_halflife_s", t.z_halflife_s);
+        p.pos("toxicity.z_halflife_fills", t.z_halflife_fills);
+        p.pos("toxicity.z_clip", t.z_clip);
+        p.pos("toxicity.kill_score_halflife_s", t.kill_score_halflife_s);
+        p.req(
+            t.markout_fill_weight > 0.0 && t.markout_fill_weight <= 1.0,
+            "toxicity.markout_fill_weight must be in (0, 1]",
+        );
+        for (name, g) in [
+            ("alpha_grid", &t.alpha_grid),
+            ("kappa_grid", &t.kappa_grid),
+            ("pull_grid", &t.pull_grid),
         ] {
-            p.finite(&format!("toxicity.weights.{name}"), w);
+            p.req(!g.is_empty(), format!("toxicity.{name} must not be empty"));
+            for &x in g.iter() {
+                p.req(
+                    x.is_finite() && x >= 0.0,
+                    format!("toxicity.{name} entries must be finite and >= 0"),
+                );
+            }
         }
         p.nonneg("toxicity.alpha", t.alpha);
         p.unit("toxicity.beta", t.beta);
@@ -749,7 +772,12 @@ impl BaseConfig {
             !b.strategies.is_empty(),
             "bench.strategies must not be empty",
         );
-        for s in &b.strategies {
+        for s in b
+            .strategies
+            .iter()
+            .chain(&b.full_strategies)
+            .chain(&b.also_paired_vs)
+        {
             p.req(
                 STRATEGIES.contains(&s.as_str()),
                 format!("bench.strategies: unknown strategy {s:?} (known: {STRATEGIES:?})"),

@@ -22,6 +22,7 @@ commands:
                            (--full adds the bench.fee_cases sensitivity runs)
   tune-naive               grid-search naive's half-spread on tuning seeds
   tune-as                  pick A–S's global gamma on tuning seeds
+  tune-tox                 pick as_tox's (alpha, kappa, pull_threshold) on tuning seeds
   calibrate                environment statistics (docs/CALIBRATION.md)
   replay <file.cmds>       rebuild the engine from a recorded stream (milestone 10)
 
@@ -107,7 +108,7 @@ fn validate_all(a: &Args) -> Result<(BaseConfig, Vec<RunConfig>), String> {
 /// × fee schedules. Writes results.csv, summary.md, latency.csv and prints
 /// the summary.
 fn bench(a: &Args, base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
-    let (strategies, skipped) = implemented_strategies(base);
+    let (strategies, skipped) = implemented_strategies(base, a.full);
     // Default (`make run`): base fees only. `--full` (`make bench-full`) adds
     // the fee-sensitivity cases (M7 review).
     let fees = match fee_schedules(base) {
@@ -315,6 +316,84 @@ fn tune_as(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// (α, κ, pull_threshold) for `tune-tox`.
+struct ToxPoint(f64, f64, f64);
+
+impl std::fmt::Display for ToxPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "α {} κ {} pull {}", self.0, self.1, self.2)
+    }
+}
+
+/// Toxicity layer (§5.5, M9): grid-search α, κ and pull_threshold for
+/// `as_tox` over the pre-declared product grid, tuning regimes and seeds
+/// only, lexicographic objective; γ stays frozen.
+fn tune_tox(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
+    let tuning: Vec<RunConfig> = runs.iter().filter(|r| !r.regime.heldout).cloned().collect();
+    let seeds: Vec<u64> = (0..base.bench.n_tune).collect();
+    let t = &base.toxicity;
+    let mut grid = Vec::new();
+    for &a in &t.alpha_grid {
+        for &k in &t.kappa_grid {
+            for &p in &t.pull_grid {
+                grid.push(ToxPoint(a, k, p));
+            }
+        }
+    }
+    let started = std::time::Instant::now();
+    let r = yubi_mm::bench::tune_points(
+        &tuning,
+        "as_tox",
+        "(alpha, kappa, pull)",
+        &grid,
+        &seeds,
+        base.bench.threads,
+        |c, p| {
+            c.base.toxicity.alpha = p.0;
+            c.base.toxicity.kappa = p.1;
+            c.base.toxicity.pull_threshold = p.2;
+        },
+    );
+    println!(
+        "as_tox PnL@V (mean ± 95% CI) on tuning seeds 0..{}, base fees, gamma = {} (frozen); \
+         held-out regime excluded\n",
+        base.bench.n_tune, base.avellaneda.gamma
+    );
+    print!("{}", r.table);
+    let b = &grid[r.best];
+    println!(
+        "\nglobal choice (lexicographic: most tuning regimes meeting the obligation, then \
+         max mean PnL@V): {b} (obligation met in {}/{} tuning regimes)",
+        r.regimes_met.0, r.regimes_met.1
+    );
+    let edge = |x: f64, g: &[f64]| {
+        let (lo, hi) = (
+            g.iter().copied().fold(f64::INFINITY, f64::min),
+            g.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        );
+        if x == lo || x == hi {
+            " (grid edge)"
+        } else {
+            ""
+        }
+    };
+    println!(
+        "edges: alpha {}{}, kappa {}{}, pull {}{}",
+        b.0,
+        edge(b.0, &t.alpha_grid),
+        b.1,
+        edge(b.1, &t.kappa_grid),
+        b.2,
+        edge(b.2, &t.pull_grid)
+    );
+    println!(
+        "freeze in configs/base.toml: [toxicity] alpha = {}, kappa = {}, pull_threshold = {}",
+        b.0, b.1, b.2
+    );
+    println!("{:.1} s", started.elapsed().as_secs_f64());
+    ExitCode::SUCCESS
+}
+
 /// docs/CALIBRATION.md: naive at h = 1 on tuning seeds 0..50, every regime,
 /// plus the two sanity variants. Prints a markdown table.
 fn calibrate(runs: &[RunConfig]) -> ExitCode {
@@ -392,7 +471,8 @@ fn main() -> ExitCode {
         }
     };
     match a.command.as_str() {
-        "validate" | "bench" | "run" | "replay" | "calibrate" | "tune-naive" | "tune-as" => {
+        "validate" | "bench" | "run" | "replay" | "calibrate" | "tune-naive" | "tune-as"
+        | "tune-tox" => {
             println!(
                 "configs OK: base + {} regimes [{}]",
                 runs.len(),
@@ -426,6 +506,7 @@ fn main() -> ExitCode {
                 "calibrate" => calibrate(&runs),
                 "tune-naive" => tune(&base, &runs),
                 "tune-as" => tune_as(&base, &runs),
+                "tune-tox" => tune_tox(&base, &runs),
                 _ => {
                     let _ = &a.positional;
                     println!("`{}` is not implemented yet (see spec §12)", a.command);

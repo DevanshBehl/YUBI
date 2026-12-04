@@ -12,3 +12,4 @@ pub mod ledger;
 pub mod metrics;
 pub mod risk;
 pub mod sim;
+pub mod toxicity;

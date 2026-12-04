@@ -77,32 +77,38 @@ min_fills = 30
 intensity_halflife_s = 60.0
 max_delta_bins = 20
 
-[toxicity]
-feature_halflife_s = 5.0
-markout_horizon_steps = 10
+[toxicity]                       # §5.5 / M9 design; used by as_tox and as_tox_logreg
+feature_halflife_s = 5.0         # EWMA half-life of flow imbalance and OFI
+markout_horizon_steps = 10       # own-fill markout horizon h (against mid; also the decomposition's h)
 vol_short_halflife_s = 2.0
 vol_long_halflife_s = 60.0
-alpha = 1.0                      # spread multiplier 1 + alpha·score
-beta = 0.5                       # size multiplier 1 - beta·score
-kappa = 0.5                      # reservation shift kappa·imbalance·σ
-pull_threshold = 0.8
-cooldown_steps = 20
-logreg_lr = 0.01
-logreg_l2 = 0.0001
-
-[toxicity.weights]
-bias = -1.0
-flow_imbalance = 1.0
-ofi = 0.5
-markout = 1.0
-vol_ratio = 0.5
+z_halflife_s = 60.0              # online z-score: EWMA mean/variance half-life
+z_warmup_steps = 100             # z = 0 until this many steps
+markout_fill_weight = 0.2        # per-fill EWMA weight of the own-markout feature
+z_halflife_fills = 20.0          # own-markout z is per matured fill (half-life in fills) ...
+z_warmup_fills = 10              # ... and 0 for the first 10 fills per side
+z_clip = 3.0                     # every z clipped to ±3
+kill_score_halflife_s = 30.0     # the kill switch reads a slow EWMA of the score (not the per-step score)
+alpha = 2.0                      # widen the threatened side by alpha·score ticks (tune-tox; grid edge, disclosed)
+beta = 0.5                       # size multiplier 1 − beta·score, within RTS 8 comparable size (fixed)
+kappa = 0.5                      # lean r by kappa·imbalance·σ̂ (tune-tox)
+pull_threshold = 0.8             # pull the threatened side above this score (tune-tox; 1.0 = never)
+cooldown_steps = 20              # a pulled side re-enters after this many steps
+logreg_lr = 0.01                 # as_tox_logreg SGD learning rate (fixed, not tuned)
+logreg_l2 = 0.0001               # as_tox_logreg L2 (fixed, not tuned)
+# `tune-tox` grid, pre-declared in spec §5.5 before any run (27 points):
+alpha_grid = [0.0, 1.0, 2.0]
+kappa_grid = [0.0, 0.5, 1.0]
+pull_grid = [0.6, 0.8, 1.0]
 
 [bench]
 n_tune = 50                      # tuning seeds 0..50
 eval_seed_start = 1000           # held-out eval seeds 1000..1000+n_eval
 n_eval = 100                     # 100 eval seeds per regime
-strategies = ["naive_tuned", "naive", "as", "as_gamma0", "as_tox"]
-baseline = "naive_tuned"         # paired comparisons are against this
+strategies = ["naive_tuned", "as", "as_tox"]   # `make run` (M8 review)
+full_strategies = ["naive", "as_gamma0", "as_tox_logreg"]   # added by `make bench-full`
+baseline = "naive_tuned"         # paired comparisons are against this ...
+also_paired_vs = ["as"]          # ... and against these ("does toxicity add value over A–S?")
 regimes = ["calm", "trending", "volatile", "toxic", "heldout_flash"]
 threads = 0                      # 0 = available_parallelism
 
