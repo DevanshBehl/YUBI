@@ -1,0 +1,110 @@
+//! Public agent interface (spec §4.4) and market-making strategies (§5).
+//!
+//! An [`Agent`] sees the market only through a [`MarketView`] plus its own
+//! events. The view is built from public data (book, tape, reference price,
+//! fee schedule) and the agent's own state (orders, inventory). **It has no
+//! field for the hidden fundamental `V`**, and the builder in `sim` takes no
+//! fundamental argument. `tests/market_view.rs` pins both facts.
+
+pub mod naive;
+
+use crate::engine::{
+    MarketStatus, OrderId, OrderRequest, Price, Qty, RequestId, RestingOrder, Side,
+};
+
+/// What an agent may ask the exchange to do. Delivered after the agent's
+/// latency (§4.1). For a market maker every action passes the risk gate (§7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// `account` is overwritten by the simulator with the sender's account.
+    Place(OrderRequest),
+    Cancel(OrderId),
+    ReduceQty(OrderId, Qty),
+    Replace(OrderId, Price, Qty, RequestId),
+}
+
+/// A pluggable market-making agent. Stable and public so external agents can
+/// be benchmarked against the built-in ones.
+pub trait Agent {
+    fn name(&self) -> &str;
+    /// Called once per step (§4.1 step 3) with the agent's own events from
+    /// this step's deliveries (counterparty accounts redacted).
+    fn on_step(&mut self, view: &MarketView, own_events: &[crate::engine::Event]) -> Vec<Action>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BookLevel {
+    pub price: Price,
+    pub qty: u128,
+}
+
+/// A trade on the public tape: no accounts, no order ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicTrade {
+    pub price: Price,
+    pub qty: Qty,
+    pub taker_side: Side,
+}
+
+/// Everything an agent can observe at a step. Deliberately excludes the
+/// fundamental `V`, other participants' identities and their orders.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarketView {
+    pub step: u64,
+    /// Seconds per step.
+    pub dt: f64,
+    /// Session end (`close_step`), the A–S horizon.
+    pub close_step: u64,
+    pub status: MarketStatus,
+    /// Top `sim.book_depth` levels, best first.
+    pub bids: Vec<BookLevel>,
+    pub asks: Vec<BookLevel>,
+    /// Trades executed in this step's deliveries.
+    pub trades: Vec<PublicTrade>,
+    /// Last trade price this session, if any.
+    pub last_trade: Option<Price>,
+    /// Mark price ×2 under the §6 mark policy: `best_bid + best_ask` if both
+    /// sides exist, else `2·last_trade`, else `2·initial_reference`.
+    pub mark_mid_x2: u64,
+    /// Public fee schedule (tenth-bps).
+    pub maker_fee_tenth_bps: i32,
+    pub taker_fee_tenth_bps: i32,
+    /// The agent's own resting orders, by id.
+    pub own_orders: Vec<RestingOrder>,
+    /// The agent's own inventory (lots).
+    pub inventory: i64,
+    /// Market maker only: false during warmup (§4.1 step 5). Actions sent
+    /// while false are dropped and counted.
+    pub can_quote: bool,
+    /// Market maker only: flatten mode (`step >= close − flatten_window`).
+    pub flatten: bool,
+}
+
+impl MarketView {
+    pub fn best_bid(&self) -> Option<Price> {
+        self.bids.first().map(|l| l.price)
+    }
+    pub fn best_ask(&self) -> Option<Price> {
+        self.asks.first().map(|l| l.price)
+    }
+    /// Mark mid in ticks (may be a half tick).
+    pub fn mark_mid(&self) -> f64 {
+        self.mark_mid_x2 as f64 / 2.0
+    }
+    /// Taker fee per lot at `price`, in ticks.
+    pub fn taker_fee_ticks(&self, price: Price) -> f64 {
+        price as f64 * self.taker_fee_tenth_bps as f64 / 100_000.0
+    }
+}
+
+/// Strategies the bench knows how to build (spec §8). `as`, `as_tox` and
+/// `as_tox_logreg` arrive in M7/M9.
+pub fn build_strategy(
+    name: &str,
+    cfg: &crate::config::BaseConfig,
+) -> Result<Box<dyn Agent>, String> {
+    match name {
+        "naive" => Ok(Box::new(naive::NaiveMM::new(cfg))),
+        other => Err(format!("strategy {other:?} is not implemented yet")),
+    }
+}

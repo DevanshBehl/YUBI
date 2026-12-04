@@ -139,6 +139,8 @@ Discrete steps. One step = `dt` seconds (config, default 0.1). In each step `t`:
 4. **Session control.** Status goes `PreOpen (0..post_only_step) → PostOnly (..open_step) → Open (..close_step) → Closed` via `SetStatus` at the configured steps (defaults 10 / 310 / 3310). LPs seed the book during `PostOnly`. At `close − flatten_window` the MM enters flatten mode. At close, all resting orders are cancelled, and leftover inventory is marked at `V_close` and reported separately.
 5. **MM warmup** *(M1 review)*. Counted from `open_step`. The MM only observes (its estimators update, it sends no orders) until **both** `sim.warmup_steps` (default 300) have passed **and** `sim.warmup_min_trades` (default 30) public trades have been observed, whichever comes later. All MM metrics (§8) start at its first quote. If the trade count is never reached, the MM never quotes and the run reports zero fills.
 
+**Implementation notes (M4).** Status changes happen in step 4 of step `t` when `status_at(t+1)` differs, so the status in force during step `t` is `status_at(t)`. Actions still queued at close are never delivered. Events reach participants with the counterparty's account and order id **redacted** (`AccountId(0)`, `OrderId(0)`): an agent learns that it traded, not with whom, so fills cannot reveal the informed trader. Market-maker actions dropped during warmup are counted (`warmup_dropped`). The engine and `ledger.check_conservation()` run every step when `sim.check_invariants`, and the full ledger reconciliation runs at close. Stream ids are `(kind << 32) | index_within_kind`, so a participant's stream does not shift when other kinds or the market maker change.
+
 **Latency is the adverse-selection mechanism (MUST):** `mm_latency ≥ sniper_latency`. This lets a jump in `V` be picked off from stale quotes before the MM can requote.
 
 ### 4.2 RNG streams
@@ -151,9 +153,11 @@ Discrete steps. One step = `dt` seconds (config, default 0.1). In each step `t`:
 |---|---|---|
 | `LiquidityProvider` ×K | Rests limit orders at `V ± Exp(offset_mean)` ticks and cancels with probability `p_cancel` per step | Background depth; competes with the MM |
 | `NoiseTrader` | Poisson(`λ_noise`) market/IOC orders, random side, size ~ Geometric | Uninformed flow the MM profits from |
-| `InformedTrader` | Sees `V + N(0, σ_signal)`; takes when `best_ask < V − θ` or `best_bid > V + θ` | **Toxic flow** |
+| `InformedTrader` | Sees `V + N(0, σ_signal)`; takes the touch when the edge beats θ **plus the taker fee per lot in ticks at that price** (M3 review): buys if `V̂ − ask > θ + fee(ask)`, sells if `bid − V̂ > θ + fee(bid)` | **Toxic flow** |
 | `MomentumTrader` | Trades in the direction of the EWMA of recent mid returns when it exceeds a threshold | Trend-chasing flow |
-| `Sniper` | Low latency; after a fundamental jump, IOCs any quote on the wrong side of the new `V` | **Adversarial** stale-quote picker |
+| `Sniper` | Low latency; after a fundamental jump, IOCs any quote on the wrong side of the new `V`, **fee-aware like `InformedTrader`** (M3 review) | **Adversarial** stale-quote picker |
+
+The population is built from the regime TOML: every kind with `count > 0`, plus the market maker. `MomentumTrader` and `Sniper` are implemented at M8; until then a regime with a non-zero count for either is refused with an error, and the shipped regimes set both to 0.
 
 Regimes: `calm`, `trending` (μ ≠ 0), `volatile` (high σ plus jumps) and `toxic` (high informed share). **`heldout_flash`** (a large jump cluster plus one-sided flow) is **never used for tuning**. Report it separately.
 
@@ -169,6 +173,8 @@ pub trait Agent {
 pub enum Action { Place(OrderRequest), Cancel(OrderId), ReduceQty(OrderId, Qty), Replace(OrderId, Price, Qty, RequestId) }
 // OrderRequest carries the client-assigned request_id (§3.4).
 ```
+
+`MarketView` (M3 review: **the market maker never sees `V`**) holds the step, `dt`, `close_step`, status, the top-N book levels, this step's public trades (price, qty, taker side; no accounts), the last trade, `mark_mid_x2` (§6), the public fee schedule, and the agent's own orders, inventory, `can_quote` (false in warmup) and `flatten`. It has no fundamental field, and `sim::market_view` takes no fundamental argument. Exogenous traders implement a separate internal `Trader` trait that also receives `World { v, noise_buy_prob }`. `tests/market_view.rs` pins the field list exhaustively and checks that views carry nothing of `V`.
 
 ---
 
@@ -231,7 +237,8 @@ Features, all causal EWMAs:
 - Each account holds `cash: i128`, `inventory: i64` (lots) and `fees_paid: i128`. **Cash and fees are in units of `1/CASH_SCALE` tick·lot, with `CASH_SCALE = 100_000`.**
 - Fees are configured in bps as a **multiple of 0.1 bp** (validated at load) and stored as integer **tenth-bps** `f` (`i32`, negative = rebate). For a fill of notional `n = price·qty` tick·lot the fee is `n·f/100_000` tick·lot, which is **exactly `n·f` cash units: there is no rounding**. A buyer's cash changes by `−n·CASH_SCALE − n·f`, a seller's by `+n·CASH_SCALE − n·f`. All fees go to an `EXCHANGE` account.
 - Defaults: maker 0 bp, taker 2 bp. The bench also runs a fee-sensitivity case with a 0.5 bp maker rebate (`bench.fee_cases`).
-- Mark-to-market uses `2·mid` (integer half-ticks) so no fractions are needed: `mtm_x2 = 2·cash + inventory·(best_bid + best_ask)·CASH_SCALE`, in units of `1/(2·CASH_SCALE)` tick·lot.
+- Mark-to-market uses `2·mid` (integer half-ticks) so no fractions are needed: `mtm_x2 = 2·cash + inventory·mid_x2·CASH_SCALE`, in units of `1/(2·CASH_SCALE)` tick·lot.
+- **Mark policy** *(M3 review)*: `mark_mid` = `(best_bid + best_ask)/2` if both sides exist, else the last trade price, else the initial reference. Every PnL is reported **twice**: **MTM@V**, against the simulator's hidden fundamental (the "true" PnL, computed only in metrics, never shown to the agent), and **MTM@mark**, against `mark_mid`.
 
 **Ledger invariants (property-tested):**
 - **Global conservation:** the sum of inventories over all accounts is 0, and the sum of cash over all accounts (including EXCHANGE) is 0 (everyone starts at 0).
@@ -271,7 +278,8 @@ Pre-trade checks, rejecting with a reason that is logged and counted:
 - Sharpe on per-step MTM changes, scaled to session length (document the scaling);
 - max drawdown;
 - fill count and fill ratio;
-- **mean markout at h ∈ {1, 10, 50} steps**;
+- **mean markout at h ∈ {1, 10, 50} steps, against both `mark_mid` and `V`** *(M3 review)*: per lot, `±(ref_{t+h} − p)`, over fills whose horizon matured before close;
+- PnL at close both **@V** (leftover inventory marked at `V_close`) and **@mark** (at the closing `mark_mid`), with `close_inv` reported separately;
 - inventory mean, standard deviation and max |q|, and % of time at the cap;
 - quotes and messages sent; kill-switch trips;
 - **strategy decision latency p50/p99/max** from `std::time::Instant`. This is written to a separate file and is not part of deterministic output.

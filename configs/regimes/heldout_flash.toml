@@ -48,7 +48,7 @@ size = 3
 participation = 0.3
 
 [traders.momentum]
-count = 2
+count = 0                        # enabled in M8 (not implemented yet)
 latency = 1
 halflife_s = 5.0
 threshold = 0.3                  # ticks/step
@@ -56,7 +56,7 @@ size = 2
 cooldown_steps = 20
 
 [traders.sniper]
-count = 2
+count = 0                        # enabled in M8 (not implemented yet)
 latency = 1                      # <= sim.mm_latency
 jump_threshold = 3.0             # ticks
 min_edge = 1.0                   # ticks

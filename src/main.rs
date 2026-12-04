@@ -5,6 +5,8 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use yubi_mm::agent::build_strategy;
+use yubi_mm::bench::{results_csv, run_one, run_plan, summary_table, Plan};
 use yubi_mm::config::{regime_path, BaseConfig, RunConfig};
 
 const USAGE: &str = "\
@@ -12,8 +14,8 @@ usage: yubi-mm <command> [options]
 
 commands:
   validate                 load and validate base.toml and every bench regime
-  run                      one session (milestone 4)
-  bench                    seeds x regimes x strategies (milestone 5)
+  run                      one session, prints its results row
+  bench                    strategies x tuning regimes x eval seeds -> out/results.csv
   replay <file.cmds>       rebuild the engine from a recorded stream (milestone 10)
 
 options:
@@ -85,6 +87,87 @@ fn validate_all(a: &Args) -> Result<(BaseConfig, Vec<RunConfig>), String> {
     }
 }
 
+/// M4 bench: implemented strategies on the tuning (non-held-out) regimes,
+/// eval seeds, base fees. Writes `out/results.csv` and prints a summary.
+fn bench(a: &Args, base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
+    let (strategies, skipped): (Vec<String>, Vec<String>) = base
+        .bench
+        .strategies
+        .iter()
+        .cloned()
+        .partition(|s| build_strategy(s, base).is_ok());
+    if !skipped.is_empty() {
+        println!(
+            "skipping strategies not implemented yet: {}",
+            skipped.join(", ")
+        );
+    }
+    let plan = Plan {
+        strategies,
+        regimes: runs
+            .iter()
+            .filter(|r| !r.regime.heldout)
+            .map(|r| r.regime.name.clone())
+            .collect(),
+        seeds: (base.bench.eval_seed_start..base.bench.eval_seed_start + base.bench.n_eval)
+            .collect(),
+    };
+    println!(
+        "M4 bench: {:?} x {:?} x seeds {}..{} (held-out regime and fee cases from M5)",
+        plan.strategies,
+        plan.regimes,
+        plan.seeds[0],
+        plan.seeds[plan.seeds.len() - 1] + 1
+    );
+    let started = std::time::Instant::now();
+    let rows = match run_plan(&a.config_dir, &plan) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(&a.out)
+        .and_then(|_| std::fs::write(a.out.join("results.csv"), results_csv(base, &rows)))
+    {
+        eprintln!("error: cannot write {}: {e}", a.out.display());
+        return ExitCode::from(1);
+    }
+    print!("{}", summary_table(base, &rows));
+    println!(
+        "{} runs in {:.1} s -> {}",
+        rows.len(),
+        started.elapsed().as_secs_f64(),
+        a.out.join("results.csv").display()
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_once(a: &Args) -> ExitCode {
+    let base_path = a.config_dir.join("base.toml");
+    let cfg = match RunConfig::load(&base_path, &regime_path(&a.config_dir, &a.regime)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    match run_one(&cfg, &a.strategy, a.seed) {
+        Ok(r) => {
+            println!(
+                "{}",
+                yubi_mm::metrics::csv_header(&cfg.base.sim.markout_horizons)
+            );
+            println!("{}", r.csv_row());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let a = match parse_args() {
         Ok(a) => a,
@@ -130,12 +213,16 @@ fn main() -> ExitCode {
                 base.bench.eval_seed_start + base.bench.n_eval,
                 1 + base.bench.fee_cases.len()
             );
-            if a.command != "validate" {
-                // Keep the flags referenced until the subcommands land.
-                let _ = (&a.positional, &a.regime, a.seed, &a.strategy, &a.out);
-                println!("`{}` is not implemented yet (see spec §12)", a.command);
+            match a.command.as_str() {
+                "validate" => ExitCode::SUCCESS,
+                "bench" => bench(&a, &base, &runs),
+                "run" => run_once(&a),
+                _ => {
+                    let _ = &a.positional;
+                    println!("`{}` is not implemented yet (see spec §12)", a.command);
+                    ExitCode::SUCCESS
+                }
             }
-            ExitCode::SUCCESS
         }
         other => {
             eprintln!("error: unknown command {other:?}\n\n{USAGE}");

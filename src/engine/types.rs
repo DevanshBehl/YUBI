@@ -202,6 +202,11 @@ pub enum RejectReason {
     NoReferencePrice,
     /// `ReduceQty` must lower the quantity.
     QuantityNotReduced,
+    /// Emitted by the simulator's pre-trade risk gate (spec §7), never by the
+    /// engine: the order would breach the worst-case inventory cap.
+    RiskInventoryCap,
+    /// Risk gate: quantity outside `1..=max_order_qty`.
+    RiskOrderQty,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

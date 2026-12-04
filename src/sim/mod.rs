@@ -1,0 +1,565 @@
+//! Deterministic discrete-time simulator (spec §4).
+//!
+//! Each step `t` runs, in order (§4.1):
+//! 1. **fundamental**: `V_t` advances on its own RNG stream;
+//! 2. **deliver** every action with `arrival_step == t`, by
+//!    `(arrival_step, submit_seq)`; market-maker actions pass the risk gate
+//!    first; events go to the ledger and to their owners;
+//! 3. **observe and decide**: each participant, in an order shuffled by the
+//!    shuffle stream, gets a [`MarketView`] (plus [`World`] for exogenous
+//!    traders only) and its own events; its actions are queued for
+//!    `t + latency`;
+//! 4. **session control**: if the status for `t + 1` differs, `SetStatus`.
+//!
+//! RNG streams (§4.2): ChaCha8, one per participant plus one for the
+//! fundamental and one for the shuffle, each seeded from a hash of
+//! `(master_seed, stream_id)`. A participant's `stream_id` is
+//! `(kind << 32) | index_within_kind`, so it does not shift when other kinds
+//! or the market maker change: exogenous randomness is identical across
+//! strategies for a seed (paired comparisons, §8).
+
+pub mod fundamental;
+pub mod latency;
+pub mod session;
+pub mod traders;
+
+use crate::agent::{build_strategy, Action, Agent, BookLevel, MarketView, PublicTrade};
+use crate::config::{RunConfig, CASH_SCALE};
+use crate::engine::{
+    AccountId, Command, Engine, EngineParams, Event, MarketStatus, OrderId, Price,
+    SequencedCommand, Side,
+};
+use crate::ledger::{Fees, Ledger};
+use crate::metrics::{MmTracker, RunId, RunResult, Totals};
+use crate::risk::RiskGate;
+use fundamental::Fundamental;
+use latency::LatencyQueue;
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use session::{flatten_at, status_at, Warmup};
+use traders::{InformedTrader, LiquidityProvider, NoiseTrader, Trader, World};
+
+// ---------------------------------------------------------------------------
+// RNG streams
+// ---------------------------------------------------------------------------
+
+/// Stream kinds. Never renumber: it would change every seeded result.
+pub mod stream {
+    pub const FUNDAMENTAL: u64 = 1 << 32;
+    pub const SHUFFLE: u64 = 2 << 32;
+    pub const LIQUIDITY_PROVIDER: u64 = 10;
+    pub const NOISE: u64 = 11;
+    pub const INFORMED: u64 = 12;
+    pub const MOMENTUM: u64 = 13;
+    pub const SNIPER: u64 = 14;
+
+    pub fn participant(kind: u64, index: u64) -> u64 {
+        (kind << 32) | index
+    }
+}
+
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// `ChaCha8Rng::seed_from_u64(hash(master_seed, stream_id))`.
+pub fn derive_rng(master_seed: u64, stream_id: u64) -> ChaCha8Rng {
+    ChaCha8Rng::seed_from_u64(splitmix64(splitmix64(master_seed) ^ stream_id))
+}
+
+// ---------------------------------------------------------------------------
+// Participants
+// ---------------------------------------------------------------------------
+
+enum Who {
+    Mm(Box<dyn Agent>),
+    Trader(Box<dyn Trader>),
+}
+
+struct Participant {
+    who: Who,
+    account: AccountId,
+    latency: u64,
+    /// Own events since the last `on_step`.
+    inbox: Vec<Event>,
+}
+
+/// The market maker is always participant 0 (account 1).
+const MM: usize = 0;
+
+fn account_of(index: usize) -> AccountId {
+    AccountId(index as u32 + 1)
+}
+
+fn index_of(account: AccountId) -> Option<usize> {
+    (account.0 as usize).checked_sub(1)
+}
+
+/// Build the population from config: the MM, then every trader kind with
+/// `count > 0`. Kinds not implemented yet are refused with an error.
+fn population(
+    cfg: &RunConfig,
+    strategy: Box<dyn Agent>,
+    seed: u64,
+) -> Result<Vec<Participant>, String> {
+    let t = &cfg.regime.traders;
+    let dt = cfg.base.sim.dt;
+    let mut ps = vec![Participant {
+        who: Who::Mm(strategy),
+        account: account_of(MM),
+        latency: cfg.base.sim.mm_latency,
+        inbox: Vec::new(),
+    }];
+    let mut add =
+        |kind: u64, count: u32, latency: u64, make: &dyn Fn(ChaCha8Rng) -> Box<dyn Trader>| {
+            for i in 0..count as u64 {
+                let rng = derive_rng(seed, stream::participant(kind, i));
+                let n = ps.len();
+                ps.push(Participant {
+                    who: Who::Trader(make(rng)),
+                    account: account_of(n),
+                    latency,
+                    inbox: Vec::new(),
+                });
+            }
+        };
+    let lp = &t.liquidity_provider;
+    add(stream::LIQUIDITY_PROVIDER, lp.count, lp.latency, &|r| {
+        Box::new(LiquidityProvider::new(lp, r))
+    });
+    let nz = &t.noise;
+    add(stream::NOISE, nz.count, nz.latency, &|r| {
+        Box::new(NoiseTrader::new(nz, dt, r))
+    });
+    let inf = &t.informed;
+    add(stream::INFORMED, inf.count, inf.latency, &|r| {
+        Box::new(InformedTrader::new(inf, r))
+    });
+    for (kind, count) in [("momentum", t.momentum.count), ("sniper", t.sniper.count)] {
+        if count > 0 {
+            return Err(format!(
+                "traders.{kind}.count = {count}: {kind} traders arrive in M8"
+            ));
+        }
+    }
+    Ok(ps)
+}
+
+// ---------------------------------------------------------------------------
+// Mark policy and views
+// ---------------------------------------------------------------------------
+
+/// §6 mark policy, ×2: `bid + ask` if both sides exist, else `2·last_trade`,
+/// else `2·initial_reference`.
+pub fn mark_mid_x2(engine: &Engine, last_trade: Option<Price>, initial_reference: Price) -> u64 {
+    match (engine.book().best_bid(), engine.book().best_ask()) {
+        (Some(b), Some(a)) => b + a,
+        _ => 2 * last_trade.unwrap_or(initial_reference),
+    }
+}
+
+/// Market-wide part of a view, built once per step.
+#[derive(Clone)]
+struct PublicState {
+    step: u64,
+    status: MarketStatus,
+    bids: Vec<BookLevel>,
+    asks: Vec<BookLevel>,
+    trades: Vec<PublicTrade>,
+    last_trade: Option<Price>,
+    mark_mid_x2: u64,
+}
+
+/// Build a participant's view. Takes no fundamental: the type system keeps
+/// `V` out of every `MarketView` (see `tests/market_view.rs`).
+pub fn market_view(
+    cfg: &RunConfig,
+    engine: &Engine,
+    ledger: &Ledger,
+    account: AccountId,
+    public: &PublicStateRef,
+    can_quote: bool,
+) -> MarketView {
+    let p = &public.0;
+    let fees = ledger.fees();
+    MarketView {
+        step: p.step,
+        dt: cfg.base.sim.dt,
+        close_step: cfg.base.sim.close_step,
+        status: p.status,
+        bids: p.bids.clone(),
+        asks: p.asks.clone(),
+        trades: p.trades.clone(),
+        last_trade: p.last_trade,
+        mark_mid_x2: p.mark_mid_x2,
+        maker_fee_tenth_bps: fees.maker_tenth_bps,
+        taker_fee_tenth_bps: fees.taker_tenth_bps,
+        own_orders: engine.book().orders_of(account),
+        inventory: ledger.account(account).inventory,
+        can_quote,
+        flatten: flatten_at(&cfg.base.sim, p.step),
+    }
+}
+
+/// Opaque handle so `market_view` can be public without exposing internals.
+pub struct PublicStateRef(PublicState);
+
+fn public_state(
+    cfg: &RunConfig,
+    engine: &Engine,
+    step: u64,
+    trades: Vec<PublicTrade>,
+    last_trade: Option<Price>,
+) -> PublicState {
+    let depth = cfg.base.sim.book_depth;
+    let level = |(price, qty)| BookLevel { price, qty };
+    PublicState {
+        step,
+        status: engine.status(),
+        bids: engine
+            .book()
+            .depth(Side::Buy, depth)
+            .into_iter()
+            .map(level)
+            .collect(),
+        asks: engine
+            .book()
+            .depth(Side::Sell, depth)
+            .into_iter()
+            .map(level)
+            .collect(),
+        trades,
+        last_trade,
+        mark_mid_x2: mark_mid_x2(engine, last_trade, cfg.base.engine.initial_reference),
+    }
+}
+
+/// Hide the counterparty in a fill routed to `me`: an agent learns that it
+/// traded, not with whom (no informed-trader identity leak).
+fn redact(e: &Event, me: AccountId) -> Event {
+    let mut e = e.clone();
+    if let Event::Fill {
+        maker_account,
+        taker_account,
+        maker_order_id,
+        taker_order_id,
+        ..
+    } = &mut e
+    {
+        if *maker_account != me {
+            *maker_account = AccountId(0);
+            *maker_order_id = OrderId(0);
+        }
+        if *taker_account != me {
+            *taker_account = AccountId(0);
+            *taker_order_id = OrderId(0);
+        }
+    }
+    e
+}
+
+fn to_command(action: Action, account: AccountId) -> Command {
+    match action {
+        Action::Place(mut r) => {
+            r.account = account;
+            Command::Place(r)
+        }
+        Action::Cancel(order_id) => Command::Cancel { account, order_id },
+        Action::ReduceQty(order_id, new_qty) => Command::ReduceQty {
+            account,
+            order_id,
+            new_qty,
+        },
+        Action::Replace(order_id, price, qty, request_id) => Command::Replace {
+            request_id,
+            account,
+            order_id,
+            price,
+            qty,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The session
+// ---------------------------------------------------------------------------
+
+/// Everything one session produces.
+pub struct SessionOutput {
+    pub result: RunResult,
+    /// Every command applied, in order (for replay, M10).
+    pub commands: usize,
+    pub v_path_len: usize,
+}
+
+pub struct Simulation<'a> {
+    cfg: &'a RunConfig,
+    engine: Engine,
+    ledger: Ledger,
+    gate: RiskGate,
+    fundamental: Fundamental,
+    fund_rng: ChaCha8Rng,
+    shuffle_rng: ChaCha8Rng,
+    participants: Vec<Participant>,
+    queue: LatencyQueue,
+    warmup: Warmup,
+    seq: u64,
+    last_trade: Option<Price>,
+    tracker: MmTracker,
+}
+
+impl<'a> Simulation<'a> {
+    pub fn new(cfg: &'a RunConfig, strategy: &str, seed: u64, fees: Fees) -> Result<Self, String> {
+        let agent = build_strategy(strategy, &cfg.base)?;
+        Self::with_agent(cfg, agent, seed, fees)
+    }
+
+    /// Run with any [`Agent`] (external agents plug in here).
+    pub fn with_agent(
+        cfg: &'a RunConfig,
+        agent: Box<dyn Agent>,
+        seed: u64,
+        fees: Fees,
+    ) -> Result<Self, String> {
+        cfg.validate().map_err(|e| e.join("; "))?;
+        let mut fund_rng = derive_rng(seed, stream::FUNDAMENTAL);
+        let fundamental = Fundamental::new(cfg, &mut fund_rng);
+        Ok(Simulation {
+            cfg,
+            engine: Engine::new(EngineParams::from_config(&cfg.base.engine)),
+            ledger: Ledger::new(fees),
+            gate: RiskGate::new(&cfg.base.risk),
+            fundamental,
+            fund_rng,
+            shuffle_rng: derive_rng(seed, stream::SHUFFLE),
+            participants: population(cfg, agent, seed)?,
+            queue: LatencyQueue::default(),
+            warmup: Warmup::new(&cfg.base.sim),
+            seq: 0,
+            last_trade: None,
+            tracker: MmTracker::default(),
+        })
+    }
+
+    pub fn fundamental(&self) -> &Fundamental {
+        &self.fundamental
+    }
+
+    fn apply(&mut self, cmd: Command) -> Vec<Event> {
+        self.seq += 1;
+        let ev = self.engine.apply(&SequencedCommand { seq: self.seq, cmd });
+        self.ledger.apply_events(&ev);
+        ev
+    }
+
+    /// Route events to owners (redacted) and the tape; record MM fills.
+    fn route(&mut self, step: u64, ev: &[Event], tape: &mut Vec<PublicTrade>) {
+        let mm = self.participants[MM].account;
+        for e in ev {
+            let mut owners: [Option<AccountId>; 2] = [None, None];
+            match *e {
+                Event::Fill {
+                    maker_account,
+                    taker_account,
+                    taker_side,
+                    price,
+                    qty,
+                    ..
+                } => {
+                    tape.push(PublicTrade {
+                        price,
+                        qty,
+                        taker_side,
+                    });
+                    self.last_trade = Some(price);
+                    owners = [Some(maker_account), Some(taker_account)];
+                    if maker_account == mm || taker_account == mm {
+                        let mm_bought = (taker_account == mm) == (taker_side == Side::Buy);
+                        self.tracker.fill(step, mm_bought, price, qty);
+                    }
+                }
+                Event::Accepted { account, .. }
+                | Event::Cancelled { account, .. }
+                | Event::Expired { account, .. }
+                | Event::Reduced { account, .. } => owners[0] = Some(account),
+                Event::Rejected { account, .. } => {
+                    owners[0] = Some(account);
+                    if account == mm {
+                        self.tracker.engine_rejects += 1;
+                    }
+                }
+                Event::StatusChanged { .. } => {}
+            }
+            for a in owners.into_iter().flatten() {
+                if let Some(p) = index_of(a).and_then(|i| self.participants.get_mut(i)) {
+                    p.inbox.push(redact(e, a));
+                }
+            }
+        }
+    }
+
+    fn set_status(&mut self, status: MarketStatus, step: u64) {
+        let ev = self.apply(Command::SetStatus(status));
+        self.route(step, &ev, &mut Vec::new());
+    }
+
+    /// Run the whole session.
+    pub fn run(mut self, id: RunId) -> SessionOutput {
+        let s = self.cfg.base.sim.clone();
+        if status_at(&s, 0) != MarketStatus::PreOpen {
+            self.set_status(status_at(&s, 0), 0);
+        }
+        for t in 0..s.close_step {
+            // 1. Fundamental.
+            let v = self.fundamental.step(t, &mut self.fund_rng);
+
+            // 2. Deliver.
+            let mut tape = Vec::new();
+            for (owner, action) in self.queue.due(t) {
+                let account = self.participants[owner].account;
+                if owner == MM {
+                    self.tracker.messages += 1;
+                    if matches!(action, Action::Place(_) | Action::Replace(..)) {
+                        self.tracker.quotes += 1;
+                    }
+                    let own = self.engine.book().orders_of(account);
+                    let inv = self.ledger.account(account).inventory;
+                    if let Err(reason) = self.gate.check(&action, inv, &own) {
+                        self.tracker.gate_rejects += 1;
+                        let (request_id, order_id) = match &action {
+                            Action::Place(r) => (Some(r.request_id), None),
+                            Action::Replace(id, _, _, r) => (Some(*r), Some(*id)),
+                            Action::Cancel(id) | Action::ReduceQty(id, _) => (None, Some(*id)),
+                        };
+                        self.participants[MM].inbox.push(Event::Rejected {
+                            request_id,
+                            account,
+                            order_id,
+                            reason,
+                        });
+                        continue;
+                    }
+                }
+                let ev = self.apply(to_command(action, account));
+                self.route(t, &ev, &mut tape);
+            }
+            if s.check_invariants {
+                if let Err(e) = self.engine.check_invariants() {
+                    panic!("step {t}: {e}");
+                }
+                if let Err(e) = self.ledger.check_conservation() {
+                    panic!("step {t}: {e}");
+                }
+            }
+
+            // 3. Observe and decide.
+            let can_quote =
+                self.warmup.observe(t, self.engine.status(), tape.len()) && t < s.close_step;
+            let public = PublicStateRef(public_state(
+                self.cfg,
+                &self.engine,
+                t,
+                tape,
+                self.last_trade,
+            ));
+            let mm_acct = self.participants[MM].account;
+            let mark_x2 = public.0.mark_mid_x2;
+            let inv = self.ledger.account(mm_acct).inventory;
+            let cash = self.ledger.account(mm_acct).cash as f64 / CASH_SCALE as f64;
+            self.tracker.sample(
+                v,
+                mark_x2,
+                inv,
+                cash + inv as f64 * v,
+                self.ledger.mtm_ticks(mm_acct, mark_x2),
+            );
+
+            let world = World {
+                v,
+                noise_buy_prob: self
+                    .fundamental
+                    .noise_buy_prob(t, self.cfg.regime.traders.noise.buy_prob),
+            };
+            let mut order: Vec<usize> = (0..self.participants.len()).collect();
+            order.shuffle(&mut self.shuffle_rng);
+            for i in order {
+                let account = self.participants[i].account;
+                let is_mm = i == MM;
+                let view = market_view(
+                    self.cfg,
+                    &self.engine,
+                    &self.ledger,
+                    account,
+                    &public,
+                    is_mm && can_quote,
+                );
+                let p = &mut self.participants[i];
+                let inbox = std::mem::take(&mut p.inbox);
+                let actions = match &mut p.who {
+                    Who::Mm(agent) => agent.on_step(&view, &inbox),
+                    Who::Trader(tr) => tr.on_step(&view, &world, &inbox),
+                };
+                let latency = p.latency;
+                if is_mm && !can_quote {
+                    // Warmup: the MM observes only.
+                    self.tracker.warmup_dropped += actions.len() as u64;
+                    continue;
+                }
+                if is_mm
+                    && self.tracker.first_quote.is_none()
+                    && actions.iter().any(|a| matches!(a, Action::Place(_)))
+                {
+                    self.tracker.first_quote = Some(t);
+                }
+                for a in actions {
+                    self.queue.submit(t + latency, i, a);
+                }
+            }
+
+            // 4. Session control.
+            let next = status_at(&s, t + 1);
+            if next != self.engine.status() {
+                self.set_status(next, t);
+            }
+        }
+
+        // Close: inventory marked at V_close (pnl_v) and at the closing mark.
+        if s.check_invariants {
+            if let Err(e) = self.ledger.check_invariants() {
+                panic!("at close: {e}");
+            }
+        }
+        let mm = self.ledger.account(self.participants[MM].account);
+        let v_close = self.fundamental.value();
+        let mark_close = mark_mid_x2(
+            &self.engine,
+            self.last_trade,
+            self.cfg.base.engine.initial_reference,
+        );
+        let cash = mm.cash as f64 / CASH_SCALE as f64;
+        let totals = Totals {
+            pnl_v: cash + mm.inventory as f64 * v_close,
+            pnl_mark: self
+                .ledger
+                .mtm_ticks(self.participants[MM].account, mark_close),
+            fees: mm.fees_paid as f64 / CASH_SCALE as f64,
+            maker_qty: mm.maker_qty,
+            taker_qty: mm.taker_qty,
+            close_inv: mm.inventory,
+            public_trades: self.warmup.trades_seen(),
+            v_close,
+        };
+        let result =
+            self.tracker
+                .finish(id, &s.markout_horizons, self.cfg.base.risk.max_inv, totals);
+        SessionOutput {
+            result,
+            commands: self.seq as usize,
+            v_path_len: s.close_step as usize,
+        }
+    }
+}

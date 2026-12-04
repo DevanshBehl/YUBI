@@ -3,6 +3,11 @@
 //!
 //! Modules are added milestone by milestone (spec §12).
 
+pub mod agent;
+pub mod bench;
 pub mod config;
 pub mod engine;
 pub mod ledger;
+pub mod metrics;
+pub mod risk;
+pub mod sim;

@@ -70,3 +70,22 @@ the diagnosis and the fix (spec §11).
   `check_invariants` (a full fill-log reconciliation, O(fills × accounts)) would
   make a session quadratic if run every step, so an O(accounts)
   `check_conservation` was split out for per-step use.
+
+## 5. Calibration sanity test was vacuous (M4)
+
+- **Generated:** `only_informed_flow_naive_loses_on_average` removed the noise
+  traders from `calm` and asserted mean naive PnL@V < 0 over 20 seeds. Its
+  guard against a vacuous pass was `fills > 0` (mean fills per run).
+- **Symptom:** the first run failed with mean PnL exactly `0.0 ± 0.0` and 0.1
+  fills per run. The message read as "informed-only flow is profitable".
+- **Diagnosis:** the MM had not traded at all. Without noise flow the market
+  prints about 17 public trades per session, so the agreed warmup rule (300
+  steps **and** 30 public trades) never cleared, and the MM quoted in only 2 of
+  20 runs. The guard was too weak to say so: 0.1 > 0. The failure looked like
+  miscalibration, but it was an interaction between the warmup rule and a thin
+  market.
+- **Fix:** both sanity tests now require that the MM quoted in every run and
+  averaged at least one fill. The informed-only test switches off only the
+  warmup's trade-count condition, with a comment. The simulator's parameters
+  were not changed. Result: −33.3 ± 22.4 per run (t = −1.48), 1.9 fills per
+  run. The warmup interaction is reported for a decision.
