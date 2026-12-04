@@ -70,6 +70,7 @@ pub struct BaseConfig {
     pub risk: RiskConfig,
     pub sim: SimConfig,
     pub mm: MmConfig,
+    pub obligation: ObligationConfig,
     pub naive: NaiveConfig,
     pub avellaneda: AvellanedaConfig,
     pub estimators: EstimatorConfig,
@@ -157,6 +158,23 @@ pub struct RiskConfig {
     pub tox_halt_steps: u32,
 }
 
+/// Market-maker obligations (§7.1, M5 review), applied to every MM strategy.
+/// A step counts as *present* when the MM has both sides resting, each with at
+/// least `min_size_lots`, and its own spread (best own ask − best own bid) is
+/// at most `max_spread_ticks`. Presence is measured over the Open steps after
+/// warmup and before flatten mode.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ObligationConfig {
+    /// Required fraction of measured steps present (0..=1).
+    pub min_presence: f64,
+    pub max_spread_ticks: u64,
+    pub min_size_lots: u64,
+    /// The summary marks a strategy FAILING in a regime where fewer than this
+    /// fraction of runs met the obligation.
+    pub min_met_rate: f64,
+}
+
 /// Session timing and simulator switches (§4).
 ///
 /// Phases: `PreOpen` for steps `0..post_only_step`, `PostOnly` (the book is
@@ -185,8 +203,11 @@ pub struct SimConfig {
     pub flatten_window: u64,
     /// Depth (levels per side) of the `MarketView` given to participants.
     pub book_depth: usize,
-    /// Run `book.check_invariants()` every step.
-    pub check_invariants: bool,
+    /// `ledger.check_conservation()` runs every step regardless. The full
+    /// book check and the full ledger reconciliation run every
+    /// `invariant_every` steps and at session end (M5 review; 1 = every step,
+    /// as in `tests/invariant_soak.rs`).
+    pub invariant_every: u64,
     /// MM order latency in steps. MUST be >= sniper latency (adverse selection).
     pub mm_latency: u64,
     /// Markout horizons in steps (§8).
@@ -567,6 +588,17 @@ impl BaseConfig {
             "risk.max_msgs_per_step must be >= 2 (one per side)",
         );
         p.req(r.max_drawdown > 0, "risk.max_drawdown must be > 0");
+        let o = &self.obligation;
+        p.unit("obligation.min_presence", o.min_presence);
+        p.unit("obligation.min_met_rate", o.min_met_rate);
+        p.req(
+            o.max_spread_ticks >= 1,
+            "obligation.max_spread_ticks must be >= 1",
+        );
+        p.req(
+            o.min_size_lots >= 1 && o.min_size_lots <= r.max_order_qty,
+            "obligation.min_size_lots must be in 1..=risk.max_order_qty",
+        );
         p.unit("risk.tox_halt_threshold", r.tox_halt_threshold);
         p.req(r.tox_halt_steps > 0, "risk.tox_halt_steps must be > 0");
 
@@ -592,6 +624,10 @@ impl BaseConfig {
         );
         p.req(s.book_depth > 0, "sim.book_depth must be > 0");
         p.req(s.mm_latency >= 1, "sim.mm_latency must be >= 1 step");
+        p.req(
+            s.invariant_every >= 1,
+            "sim.invariant_every must be >= 1 step",
+        );
         p.req(
             !s.markout_horizons.is_empty(),
             "sim.markout_horizons must not be empty",

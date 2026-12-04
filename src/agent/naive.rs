@@ -133,7 +133,10 @@ impl Agent for NaiveMM {
 
     fn on_step(&mut self, view: &MarketView, own_events: &[Event]) -> Vec<Action> {
         self.track(own_events);
-        if !view.can_quote {
+        // After a kill switch trip the gate has cancelled everything; naive
+        // has no reducing logic, so it simply stops (leftover inventory is
+        // marked at close).
+        if !view.can_quote || view.kill_switch {
             return Vec::new();
         }
         let mid = view.mark_mid();

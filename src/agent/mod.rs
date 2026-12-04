@@ -30,6 +30,11 @@ pub trait Agent {
     /// Called once per step (§4.1 step 3) with the agent's own events from
     /// this step's deliveries (counterparty accounts redacted).
     fn on_step(&mut self, view: &MarketView, own_events: &[crate::engine::Event]) -> Vec<Action>;
+    /// The strategy's current toxicity score in `[0, 1]`, if it has one. The
+    /// risk gate's kill switch halts on it (§7); `None` never halts.
+    fn toxicity(&self) -> Option<f64> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +83,9 @@ pub struct MarketView {
     pub can_quote: bool,
     /// Market maker only: flatten mode (`step >= close − flatten_window`).
     pub flatten: bool,
+    /// Market maker only: the risk gate's kill switch has tripped (latched;
+    /// all orders were cancelled, only reducing IOC orders pass).
+    pub kill_switch: bool,
 }
 
 impl MarketView {

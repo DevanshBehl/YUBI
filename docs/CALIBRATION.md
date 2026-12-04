@@ -142,10 +142,12 @@ PnL is mean ± standard error over seeds (t in brackets). Reproduce with
 
 ### Notes
 
-- **calm informed share is 0.7%.** With θ = 3 and a 2-tick taker fee, the
-  single calm informed trader needs a 5-tick gap, and calm rarely opens one.
-  calm is therefore effectively uninformed. That is acceptable for a baseline
-  market, but "calm" and "calm, no informed" are almost the same market.
+- **calm informed share is 0.7%** (kept by decision at the M5 review). With
+  θ = 3 and a 2-tick taker fee, calm's single informed trader needs a 5-tick
+  gap, and calm rarely opens one. calm therefore stays effectively uninformed,
+  and "calm" and "calm, no informed" are almost the same market. The informed
+  trader stays in the config anyway, so calm still contains some
+  fee-aware informed flow when a gap does open.
 - **volatile:** naive takes 41% of volume, just above the calm band. There is
   no target for volatile, and its LPs are swept often.
 - **trending:** naive h = 1 loses about 6,300 per run against the drift.

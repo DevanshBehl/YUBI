@@ -207,6 +207,16 @@ pub enum RejectReason {
     RiskInventoryCap,
     /// Risk gate: quantity outside `1..=max_order_qty`.
     RiskOrderQty,
+    /// Risk gate: limit price more than `max_quote_distance` from the mark mid.
+    RiskQuoteDistance,
+    /// Risk gate: more than `max_msgs_per_step` messages this step.
+    RiskMsgRate,
+    /// Risk gate: kill switch tripped; only reducing IOC orders pass.
+    RiskKillSwitch,
+    /// Risk gate: flatten mode; only inventory-reducing orders pass.
+    RiskFlattenOnly,
+    /// Risk gate: a resting order would cross the MM's own opposite order.
+    RiskSelfCross,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

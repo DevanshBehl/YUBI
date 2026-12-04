@@ -318,6 +318,14 @@ pub fn paired(a: &[(u64, f64)], b: &[(u64, f64)]) -> Paired {
     }
 }
 
+/// Share of runs that met the §7.1 obligation (NaN for no runs).
+pub fn met_rate(rows: &[&RunResult]) -> f64 {
+    if rows.is_empty() {
+        return f64::NAN;
+    }
+    rows.iter().filter(|r| r.obligation_met).count() as f64 / rows.len() as f64
+}
+
 // ---------------------------------------------------------------------------
 // summary.md
 // ---------------------------------------------------------------------------
@@ -338,6 +346,8 @@ fn metrics() -> Vec<Metric> {
         ("fills", 0, |r| r.fills as f64),
         ("inv sd", 1, |r| r.inv_sd),
         ("max DD@V", 0, |r| r.max_dd_v),
+        ("presence %", 1, |r| r.presence_pct),
+        ("own spread", 2, |r| r.quoted_spread),
     ]
 }
 
@@ -392,6 +402,17 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
         "- cells are mean ± 95% CI (t-distribution) over seeds; PnL in tick·lot; \
          PnL@V = spread + adverse + inventory − fees; markouts in ticks/lot"
     );
+    let ob = &base.obligation;
+    let _ = writeln!(
+        o,
+        "- obligation (§7.1): both sides ≥ {} lot, own spread ≤ {} ticks, on ≥ {:.0}% of \
+         steps after warmup and before flatten; **FAILING** = fewer than {:.0}% of a \
+         regime's runs met it, whatever the PnL; kills = runs where the kill switch tripped",
+        ob.min_size_lots,
+        ob.max_spread_ticks,
+        100.0 * ob.min_presence,
+        100.0 * ob.min_met_rate
+    );
 
     let mut mcols: Vec<Column> = metrics()
         .into_iter()
@@ -441,11 +462,11 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
                 continue;
             }
             let _ = writeln!(o, "\n### {title}\n");
-            let _ = write!(o, "| regime | strategy |");
+            let _ = write!(o, "| regime | strategy | obligation met | kills |");
             for (n, _, _) in &mcols {
                 let _ = write!(o, " {n} |");
             }
-            let _ = write!(o, "\n|---|---|");
+            let _ = write!(o, "\n|---|---|---|---|");
             for _ in &mcols {
                 let _ = write!(o, "---|");
             }
@@ -460,7 +481,19 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
                                 && r.id.strategy == *st
                         })
                         .collect();
-                    let _ = write!(o, "| {} | {st} |", c.regime.name);
+                    let met = met_rate(&g);
+                    let flag = if met < ob.min_met_rate {
+                        " **FAILING**"
+                    } else {
+                        ""
+                    };
+                    let kills = g.iter().filter(|r| r.kill_step.is_some()).count();
+                    let _ = write!(
+                        o,
+                        "| {} | {st}{flag} | {:.0}% | {kills} |",
+                        c.regime.name,
+                        100.0 * met
+                    );
                     for (_, p, f) in &mcols {
                         let _ = write!(o, " {} |", Ci::of(g.iter().map(|r| f(r))).fmt(*p));
                     }
@@ -489,6 +522,19 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
                         .collect()
                 };
                 for st in &others {
+                    let g: Vec<&RunResult> = rows
+                        .iter()
+                        .filter(|r| {
+                            r.id.fee_case == *fee
+                                && r.id.regime == c.regime.name
+                                && r.id.strategy == **st
+                        })
+                        .collect();
+                    let label = if met_rate(&g) < ob.min_met_rate {
+                        format!("{st} **FAILING**")
+                    } else {
+                        st.to_string()
+                    };
                     let pv = paired(&series(st, |r| r.pnl_v), &series(baseline, |r| r.pnl_v));
                     let pm = paired(
                         &series(st, |r| r.pnl_mark),
@@ -496,7 +542,7 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
                     );
                     let _ = writeln!(
                         o,
-                        "| {} | {st} | {} | {:+.2} | {:.0}% | {} | {:+.2} | {:.0}% |",
+                        "| {} | {label} | {} | {:+.2} | {:.0}% | {} | {:+.2} | {:.0}% |",
                         c.regime.name,
                         pv.diff.fmt(0),
                         pv.t,
@@ -517,13 +563,16 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
 // ---------------------------------------------------------------------------
 
 pub struct TuneResult {
-    /// Global choice: maximises PnL@V averaged over the tuning regimes.
-    pub best: f64,
+    /// Global choice: maximises PnL@V averaged over the tuning regimes among
+    /// the half-spreads that meet the obligation (met rate ≥
+    /// `obligation.min_met_rate`) in EVERY tuning regime. `None` if none does.
+    pub best: Option<f64>,
     pub table: String,
 }
 
 /// Grid-search naive's half-spread over `grid` on `configs` (tuning regimes,
-/// never the held-out one) × `seeds` (tuning seeds), base fees.
+/// never the held-out one) × `seeds` (tuning seeds), base fees, subject to
+/// the §7.1 obligation.
 pub fn tune_naive(
     configs: &[RunConfig],
     grid: &[f64],
@@ -542,47 +591,77 @@ pub fn tune_naive(
             jobs.push(c);
         }
     }
-    let means: Vec<Ci> = par_map(&jobs, 1, |c| {
+    let min_met = configs[0].base.obligation.min_met_rate;
+    // (PnL@V CI, obligation met rate) per (regime, h).
+    let cells: Vec<(Ci, f64)> = par_map(&jobs, 1, |c| {
         let rows = par_map(seeds, threads, |&s| {
             run_one(c, "naive", s).expect("valid config")
         });
-        Ci::of(rows.iter().map(|r| r.pnl_v))
+        let refs: Vec<&RunResult> = rows.iter().collect();
+        (Ci::of(rows.iter().map(|r| r.pnl_v)), met_rate(&refs))
     });
-    let at = |ri: usize, hi: usize| means[ri * grid.len() + hi];
+    let at = |ri: usize, hi: usize| cells[ri * grid.len() + hi];
+    let nr = configs.len();
+    let feasible = |hi: usize| (0..nr).all(|ri| at(ri, hi).1 >= min_met);
+    let pooled = |hi: usize| (0..nr).map(|ri| at(ri, hi).0.mean).sum::<f64>() / nr as f64;
+    let argmax = |cands: Vec<usize>, f: &dyn Fn(usize) -> f64| {
+        cands.into_iter().max_by(|&a, &b| f(a).total_cmp(&f(b)))
+    };
+    let all: Vec<usize> = (0..grid.len()).collect();
+    let best = argmax(
+        all.iter().copied().filter(|&h| feasible(h)).collect(),
+        &pooled,
+    );
+
     let mut t = String::from("| half-spread |");
     for c in configs {
         let _ = write!(t, " {} |", c.regime.name);
     }
-    t.push_str(" mean over regimes |\n|---|");
+    t.push_str(" mean over regimes | feasible |\n|---|");
     for _ in configs {
         t.push_str("---|");
     }
-    t.push_str("---|\n");
-    let mut best = (f64::NEG_INFINITY, grid[0]);
-    let per_regime_best: Vec<usize> = (0..configs.len())
-        .map(|ri| {
-            (0..grid.len())
-                .max_by(|&a, &b| at(ri, a).mean.total_cmp(&at(ri, b).mean))
-                .unwrap()
-        })
-        .collect();
+    t.push_str("---|---|\n");
     for (hi, &h) in grid.iter().enumerate() {
-        let _ = write!(t, "| {h} |");
-        let mut sum = 0.0;
-        for (ri, &best_hi) in per_regime_best.iter().enumerate() {
-            let ci = at(ri, hi);
-            sum += ci.mean;
-            let mark = if best_hi == hi { " **(best)**" } else { "" };
-            let _ = write!(t, " {}{mark} |", ci.fmt(0));
+        let _ = write!(
+            t,
+            "| {h}{} |",
+            if Some(hi) == best {
+                " **(chosen)**"
+            } else {
+                ""
+            }
+        );
+        for ri in 0..nr {
+            let (ci, met) = at(ri, hi);
+            let _ = write!(t, " {} (met {:.0}%) |", ci.fmt(0), 100.0 * met);
         }
-        let pooled = sum / configs.len() as f64;
-        if pooled > best.0 {
-            best = (pooled, h);
-        }
-        let _ = writeln!(t, " {pooled:.0} |");
+        let _ = writeln!(
+            t,
+            " {:.0} | {} |",
+            pooled(hi),
+            if feasible(hi) { "yes" } else { "no" }
+        );
+    }
+    let _ = writeln!(t, "\nPer-regime optima (context only; not used):\n");
+    let _ = writeln!(
+        t,
+        "| regime | best h, unconstrained | best h, obligation met in that regime |\n|---|---|---|"
+    );
+    for (ri, c) in configs.iter().enumerate() {
+        let un = argmax(all.clone(), &|hi| at(ri, hi).0.mean);
+        let con = argmax(
+            all.iter()
+                .copied()
+                .filter(|&hi| at(ri, hi).1 >= min_met)
+                .collect(),
+            &|hi| at(ri, hi).0.mean,
+        );
+        let show = |x: Option<usize>| x.map_or("none".to_string(), |hi| grid[hi].to_string());
+        let _ = writeln!(t, "| {} | {} | {} |", c.regime.name, show(un), show(con));
     }
     TuneResult {
-        best: best.1,
+        best: best.map(|hi| grid[hi]),
         table: t,
     }
 }

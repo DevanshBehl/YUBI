@@ -258,18 +258,32 @@ Features, all causal EWMAs:
 
 ## 7. Risk gate (`risk.rs`), applied to every MM action before the engine
 
-Pre-trade checks, rejecting with a reason that is logged and counted:
-- **Worst-case inventory:** `|inventory + open_buy_qty − open_sell_qty|` is not checked naively. Instead require **`inventory + open_buy_qty + new_buy ≤ max_inv`** and **`inventory − open_sell_qty − new_sell ≥ −max_inv`**. The cap therefore holds even if every open order fills.
-- `1 ≤ qty ≤ max_order_qty`, and `price` within `max_quote_distance` ticks of the mid.
-- Message rate ≤ `max_msgs_per_step`.
-- **Kill switch:** it trips when MTM drawdown from peak exceeds `max_drawdown` or the toxicity score stays above the halt threshold for N steps. On trip it cancels all orders and allows only inventory-reducing IOC orders. It is latched until session end.
+The gate is the MM's own risk system: it sees the MM's orders and inventory, the mark mid and MTM@mark (§6), never `V`. Pre-trade checks on `Place`/`Replace`, in this order (the first failure is the logged, counted reject reason) *(M6)*:
+1. **Message rate:** at most `max_msgs_per_step` messages delivered per step, in every state (unknown order ids and kill mode included). Every message counts, but a `Cancel` or `ReduceQty` is **never** rejected: refusing to pull a quote would add risk, not remove it.
+2. **Kill switch:** once tripped, only an IOC/market order that reduces `|inventory|` without flipping it passes, and it still faces the checks below; a `Replace` never passes.
+3. `1 ≤ qty ≤ max_order_qty`.
+4. A limit `price` within `max_quote_distance` ticks of the mark mid.
+5. **Flatten mode:** only orders on the reducing side whose worst case (open orders on that side included) stays on the same side of zero.
+6. **Worst-case inventory:** `|inventory + open_buy_qty − open_sell_qty|` is not checked naively. Instead require **`inventory + open_buy_qty + new_buy ≤ max_inv`** and **`inventory − open_sell_qty − new_sell ≥ −max_inv`**, with a `Replace` excluding the order it replaces. The cap therefore holds even if every open order fills.
+7. **No self-cross:** an order that can rest (GTC limit) must not cross the MM's own opposite orders.
 
-**Risk invariants (property-tested with a random adversarial action stream):**
+**Kill switch:** evaluated once per step after deliveries, from the end of warmup. It trips when MTM@mark drawdown from its peak exceeds `max_drawdown`, or when the strategy's toxicity score (`Agent::toxicity()`, `None` for strategies without one) stays above `tox_halt_threshold` for `tox_halt_steps` consecutive steps. On trip the simulator cancels every MM order at once (not subject to latency). It is latched until session end, the MM's `MarketView.kill_switch` is set, and the run records `kill_step` and `kill_reason`.
+
+**Risk invariants (`tests/risk_props.rs`, random and adversarial action streams):**
 - `|inventory| ≤ max_inv` at every step;
 - no order exceeds `max_order_qty`;
-- after the kill switch trips, no order increases `|inventory|`;
+- after the kill switch trips, no order increases `|inventory|`, and nothing rests;
 - MM resting orders are never crossed against each other (`own_bid < own_ask`);
-- in flatten mode, only reducing orders are sent.
+- in flatten mode, only reducing orders are sent;
+- at most `max_msgs_per_step` Place/Replace accepted per step.
+
+Layer 1 checks the gate against a reference model under 512 random op streams. Layer 2 runs an adversarial agent through the real simulator with the full engine and ledger checks on every step. Coverage guards assert that every reject reason, a kill, and accepted orders in flatten and kill mode are all reached.
+
+### 7.1 Market-maker obligations *(M5 review)*
+
+These apply to **every** MM strategy (`[obligation]` in `base.toml`). A step counts as *present* when the MM has both sides resting, each with ≥ `min_size_lots` (1), and its own spread (best own ask − best own bid) is ≤ `max_spread_ticks` (6). Presence is measured over the Open steps after warmup and **before flatten mode**: flatten is one-sided by design (§4.1), so it is excluded. Quote pulling by the toxicity layer and a kill switch trip are not excused; they count as absence. A run **meets** the obligation when presence ≥ `min_presence` (90%).
+
+Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread when two-sided), `obligation_met`, `kill_step` and `kill_reason`. The summary marks a strategy **FAILING** in any regime where fewer than `min_met_rate` (95%) of its runs met the obligation, regardless of PnL. `tune-naive` searches only half-spreads that meet the obligation in every tuning regime.
 
 ---
 
@@ -302,6 +316,7 @@ Pre-trade checks, rejecting with a reason that is logged and counted:
 ## 9. Determinism and replay
 
 - Same config and seed must give a **byte-identical** `results.csv`, excluding the latency columns. Test this in `tests/determinism.rs` with two runs and compare hashes.
+- **Invariant cadence** *(M5 review)*: `ledger.check_conservation()` runs every step. The full book check and the full ledger reconciliation run every `sim.invariant_every` (100) steps and at session end. `tests/invariant_soak.rs` runs every regime (held-out included) × 10 seeds with both full checks on every step.
 - `--record` writes the command stream of one run to `out/run_<seed>.cmds` (one line of text per `SequencedCommand`). `replay` rebuilds the engine from that file and asserts identical events. This is a cheap equivalent of the Atlas WAL, kept for the defence.
 
 ---

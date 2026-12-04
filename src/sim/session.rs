@@ -94,7 +94,7 @@ mod tests {
             warmup_max_steps: 600,
             flatten_window: 100,
             book_depth: 5,
-            check_invariants: true,
+            invariant_every: 1,
             mm_latency: 2,
             markout_horizons: vec![1],
         }

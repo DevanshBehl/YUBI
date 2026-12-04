@@ -61,6 +61,14 @@ pub struct MmTracker {
     pub warmup_dropped: u64,
     /// Wall-clock ns per `on_step` call of the MM (not deterministic).
     pub decision_ns: Vec<u64>,
+    /// Obligation (§7.1): measured steps, steps present, own-spread sum and
+    /// count over steps with both sides.
+    obl_steps: u64,
+    obl_present: u64,
+    obl_spread_sum: u64,
+    obl_spread_n: u64,
+    /// Kill switch `(step, reason)`, if it tripped.
+    pub kill: Option<(u64, &'static str)>,
 }
 
 /// Decision-latency percentiles for one run (ns).
@@ -135,6 +143,19 @@ impl MmTracker {
         dd
     }
 
+    /// One obligation-measured step: the MM's own spread (both sides at least
+    /// `min_size_lots`), or `None` if a side is missing.
+    pub fn presence(&mut self, own_spread: Option<u64>, max_spread: u64) {
+        self.obl_steps += 1;
+        if let Some(sp) = own_spread {
+            self.obl_spread_sum += sp;
+            self.obl_spread_n += 1;
+            if sp <= max_spread {
+                self.obl_present += 1;
+            }
+        }
+    }
+
     pub fn latency(&self) -> LatencyStats {
         LatencyStats::from_samples(&self.decision_ns)
     }
@@ -176,10 +197,16 @@ impl MmTracker {
         horizons: &[u64],
         decomp_h: u64,
         max_inv: i64,
+        min_presence: f64,
         totals: Totals,
         env: EnvStats,
     ) -> RunResult {
         let (spread_pnl, adverse_pnl, inventory_pnl) = self.decompose(decomp_h, totals.v_close);
+        let presence = if self.obl_steps == 0 {
+            0.0
+        } else {
+            self.obl_present as f64 / self.obl_steps as f64
+        };
         let from = self.first_quote.map_or(self.v.len(), |s| s as usize);
         let inv = &self.inv[from.min(self.inv.len())..];
         let n = inv.len().max(1) as f64;
@@ -228,6 +255,15 @@ impl MmTracker {
             engine_rejects: self.engine_rejects,
             warmup_dropped: self.warmup_dropped,
             first_quote_step: self.first_quote,
+            presence_pct: 100.0 * presence,
+            quoted_spread: if self.obl_spread_n == 0 {
+                f64::NAN
+            } else {
+                self.obl_spread_sum as f64 / self.obl_spread_n as f64
+            },
+            obligation_met: self.obl_steps > 0 && presence >= min_presence,
+            kill_step: self.kill.map(|k| k.0),
+            kill_reason: self.kill.map(|k| k.1),
             public_trades: totals.public_trades,
             v_close: totals.v_close,
             env,
@@ -377,6 +413,12 @@ pub struct RunResult {
     pub engine_rejects: u64,
     pub warmup_dropped: u64,
     pub first_quote_step: Option<u64>,
+    /// §7.1: % of measured steps present; mean own spread when two-sided.
+    pub presence_pct: f64,
+    pub quoted_spread: f64,
+    pub obligation_met: bool,
+    pub kill_step: Option<u64>,
+    pub kill_reason: Option<&'static str>,
     pub public_trades: u64,
     pub v_close: f64,
     pub env: EnvStats,
@@ -406,6 +448,7 @@ pub fn csv_header(horizons: &[u64]) -> String {
     h.push_str(
         ",quotes,messages,gate_rejects,engine_rejects,warmup_dropped,first_quote_step,public_trades,v_close",
     );
+    h.push_str(",presence_pct,quoted_spread,obligation_met,kill_step,kill_reason");
     h.push_str(
         ",warmup_timeout,env_spread_median,env_one_sided_pct,env_mid_v_abs,env_stale_pct,\
          env_public_lots,env_mm_share_pct,env_informed_taker_pct",
@@ -455,6 +498,15 @@ impl RunResult {
             r.first_quote_step.map_or(String::new(), |x| x.to_string()),
             r.public_trades,
             f(r.v_close)
+        );
+        let _ = write!(
+            s,
+            ",{},{},{},{},{}",
+            f(r.presence_pct),
+            f(r.quoted_spread),
+            u8::from(r.obligation_met),
+            r.kill_step.map_or(String::new(), |x| x.to_string()),
+            r.kill_reason.unwrap_or("")
         );
         let e = &r.env;
         let _ = write!(

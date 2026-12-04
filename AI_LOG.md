@@ -89,3 +89,26 @@ the diagnosis and the fix (spec §11).
   warmup's trade-count condition, with a comment. The simulator's parameters
   were not changed. Result: −33.3 ± 22.4 per run (t = −1.48), 1.9 fills per
   run. The warmup interaction is reported for a decision.
+
+## 6. Risk gate let messages through its own limits (M6)
+
+- **Generated:** the full §7 gate in `src/risk.rs`, with unit tests that
+  passed.
+- **Symptom:** the first runs of the model-based property test
+  `gate_keeps_every_risk_invariant` (`tests/risk_props.rs`) shrank to three
+  real gate bugs, one after another:
+  1. a `Replace` naming an **unknown** order returned `Ok` *before* the
+     message-rate check, so an agent could send unlimited messages per step;
+  2. after the kill switch tripped, reducing IOCs **skipped the rate limit**,
+     because the rate check was guarded by `killed.is_none()`;
+  3. after a kill, a reducing IOC with **qty 0** was accepted: the kill branch
+     returned `Ok` before the quantity check.
+- **Diagnosis:** all three are early-`return Ok` paths that skipped checks
+  written further down. The unit tests only covered one check at a time.
+- **Fix:** the rate check now comes first for every Place/Replace. The kill
+  branch only ever *rejects*, and a reducing IOC falls through every other
+  check. Each case now has a unit-test regression. Two other shrunk failures
+  were mistakes in my test model, not the gate: it treated an unknown-id
+  Replace as risk-adding, and it required a no-op Replace in flatten mode to
+  strictly reduce. Mutation check afterwards: 8 of 8 planted gate bugs and
+  the "no cancel-all on trip" simulator bug are caught.

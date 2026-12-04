@@ -31,7 +31,7 @@ use crate::engine::{
 };
 use crate::ledger::{Fees, Ledger};
 use crate::metrics::{EnvTracker, MmTracker, RunId, RunResult, Totals};
-use crate::risk::RiskGate;
+use crate::risk::{GateCtx, RiskGate};
 use fundamental::Fundamental;
 use latency::LatencyQueue;
 use rand::seq::SliceRandom;
@@ -206,6 +206,8 @@ pub fn market_view(
         inventory: ledger.account(account).inventory,
         can_quote,
         flatten: flatten_at(&cfg.base.sim, p.step),
+        // Set by the simulator for the MM only.
+        kill_switch: false,
     }
 }
 
@@ -420,6 +422,40 @@ impl<'a> Simulation<'a> {
         }
     }
 
+    /// Update the kill switch; on a trip, cancel every MM order at once.
+    fn kill_switch(&mut self, t: u64, tape: &mut Vec<PublicTrade>) {
+        let account = self.participants[MM].account;
+        let mark = mark_mid_x2(
+            &self.engine,
+            self.last_trade,
+            self.cfg.base.engine.initial_reference,
+        );
+        let mtm = self.ledger.mtm_ticks(account, mark);
+        let tox = match &self.participants[MM].who {
+            Who::Mm(a) => a.toxicity(),
+            Who::Trader(_) => None,
+        };
+        if self.gate.observe(t, mtm, tox).is_some() {
+            for o in self.engine.book().orders_of(account) {
+                let ev = self.apply(Command::Cancel {
+                    account,
+                    order_id: o.id,
+                });
+                self.route(t, &ev, tape);
+            }
+        }
+    }
+
+    /// Full book invariants and full ledger reconciliation (O(book + fills)).
+    fn full_checks(&self, at: &str) {
+        if let Err(e) = self.engine.check_invariants() {
+            panic!("{at}: {e}");
+        }
+        if let Err(e) = self.ledger.check_invariants() {
+            panic!("{at}: {e}");
+        }
+    }
+
     fn set_status(&mut self, status: MarketStatus, step: u64) {
         let ev = self.apply(Command::SetStatus(status));
         self.route(step, &ev, &mut Vec::new());
@@ -445,8 +481,18 @@ impl<'a> Simulation<'a> {
                         self.tracker.quotes += 1;
                     }
                     let own = self.engine.book().orders_of(account);
-                    let inv = self.ledger.account(account).inventory;
-                    if let Err(reason) = self.gate.check(&action, inv, &own) {
+                    let ctx = GateCtx {
+                        step: t,
+                        inventory: self.ledger.account(account).inventory,
+                        own: &own,
+                        mark_mid_x2: mark_mid_x2(
+                            &self.engine,
+                            self.last_trade,
+                            self.cfg.base.engine.initial_reference,
+                        ),
+                        flatten: flatten_at(&s, t),
+                    };
+                    if let Err(reason) = self.gate.check(&action, &ctx) {
                         self.tracker.gate_rejects += 1;
                         let (request_id, order_id) = match &action {
                             Action::Place(r) => (Some(r.request_id), None),
@@ -465,13 +511,15 @@ impl<'a> Simulation<'a> {
                 let ev = self.apply(to_command(action, account));
                 self.route(t, &ev, &mut tape);
             }
-            if s.check_invariants {
-                if let Err(e) = self.engine.check_invariants() {
-                    panic!("step {t}: {e}");
-                }
-                if let Err(e) = self.ledger.check_conservation() {
-                    panic!("step {t}: {e}");
-                }
+            // Kill switch (§7): evaluated on MTM@mark once the MM is active.
+            if self.active {
+                self.kill_switch(t, &mut tape);
+            }
+            if let Err(e) = self.ledger.check_conservation() {
+                panic!("step {t}: {e}");
+            }
+            if t % s.invariant_every == 0 {
+                self.full_checks(&format!("step {t}"));
             }
 
             // 3. Observe and decide.
@@ -508,6 +556,21 @@ impl<'a> Simulation<'a> {
                 cash + inv as f64 * v,
                 self.ledger.mtm_ticks(mm_acct, mark_x2),
             );
+            // Obligation presence (§7.1): active, not in flatten mode.
+            if can_quote && !flatten_at(&s, t) {
+                let ob = &self.cfg.base.obligation;
+                let own = self.engine.book().orders_of(mm_acct);
+                let best = |side: Side| {
+                    own.iter()
+                        .filter(move |o| o.side == side && o.qty >= ob.min_size_lots)
+                        .map(|o| o.price)
+                };
+                let spread = match (best(Side::Buy).max(), best(Side::Sell).min()) {
+                    (Some(b), Some(a)) => Some(a - b),
+                    _ => None,
+                };
+                self.tracker.presence(spread, ob.max_spread_ticks);
+            }
 
             let world = World {
                 v,
@@ -520,7 +583,7 @@ impl<'a> Simulation<'a> {
             for i in order {
                 let account = self.participants[i].account;
                 let is_mm = i == MM;
-                let view = market_view(
+                let mut view = market_view(
                     self.cfg,
                     &self.engine,
                     &self.ledger,
@@ -528,6 +591,7 @@ impl<'a> Simulation<'a> {
                     &public,
                     is_mm && can_quote,
                 );
+                view.kill_switch = is_mm && self.gate.killed().is_some();
                 let p = &mut self.participants[i];
                 let inbox = std::mem::take(&mut p.inbox);
                 let actions = match &mut p.who {
@@ -566,11 +630,7 @@ impl<'a> Simulation<'a> {
         }
 
         // Close: inventory marked at V_close (pnl_v) and at the closing mark.
-        if s.check_invariants {
-            if let Err(e) = self.ledger.check_invariants() {
-                panic!("at close: {e}");
-            }
-        }
+        self.full_checks("at close");
         let mm = self.ledger.account(self.participants[MM].account);
         let v_close = self.fundamental.value();
         let mark_close = mark_mid_x2(
@@ -592,12 +652,14 @@ impl<'a> Simulation<'a> {
             v_close,
         };
         let env = self.env.finish(self.warmup.timed_out());
+        self.tracker.kill = self.gate.killed().map(|(t, r)| (t, r.as_str()));
         let latency = self.tracker.latency();
         let result = self.tracker.finish(
             id,
             &s.markout_horizons,
             self.cfg.base.toxicity.markout_horizon_steps,
             self.cfg.base.risk.max_inv,
+            self.cfg.base.obligation.min_presence,
             totals,
             env,
         );

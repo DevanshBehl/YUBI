@@ -168,19 +168,23 @@ fn tune(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
         base.bench.n_tune
     );
     print!("{}", r.table);
-    println!(
-        "\nglobal choice (max mean PnL@V over tuning regimes): half-spread = {}",
-        r.best
-    );
-    println!(
-        "freeze in configs/base.toml: [naive] tuned_half_spread = {:.1}",
-        r.best
-    );
-    if (r.best - base.naive.tuned_half_spread).abs() > 1e-9 {
-        println!(
-            "NOTE: configured tuned_half_spread = {} differs from the search result",
-            base.naive.tuned_half_spread
-        );
+    match r.best {
+        Some(h) => {
+            println!(
+                "\nglobal choice (max mean PnL@V over tuning regimes, obligation met in every \
+                 tuning regime): half-spread = {h}"
+            );
+            println!("freeze in configs/base.toml: [naive] tuned_half_spread = {h:.1}");
+            if (h - base.naive.tuned_half_spread).abs() > 1e-9 {
+                println!(
+                    "NOTE: configured tuned_half_spread = {} differs from the search result",
+                    base.naive.tuned_half_spread
+                );
+            }
+        }
+        None => {
+            println!("\nNO half-spread in the grid meets the obligation in every tuning regime")
+        }
     }
     println!("{:.1} s", started.elapsed().as_secs_f64());
     ExitCode::SUCCESS

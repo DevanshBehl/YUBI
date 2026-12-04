@@ -40,6 +40,7 @@ fn market_view_fields_are_all_observable() {
             inventory,
             can_quote,
             flatten,
+            kill_switch,
         } = v;
         let _: (u64, f64, u64, MarketStatus) = (step, dt, close_step, status);
         let _: (Vec<BookLevel>, Vec<BookLevel>, Vec<PublicTrade>) = (bids, asks, trades);
@@ -49,7 +50,8 @@ fn market_view_fields_are_all_observable() {
             maker_fee_tenth_bps,
             taker_fee_tenth_bps,
         );
-        let _: (Vec<RestingOrder>, i64, bool, bool) = (own_orders, inventory, can_quote, flatten);
+        let _: (Vec<RestingOrder>, i64, bool, bool, bool) =
+            (own_orders, inventory, can_quote, flatten, kill_switch);
     }
     let _ = shape;
 }

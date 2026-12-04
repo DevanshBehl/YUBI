@@ -294,6 +294,7 @@ mod tests {
             inventory: 0,
             can_quote: false,
             flatten: false,
+            kill_switch: false,
         }
     }
 
