@@ -153,7 +153,26 @@ PnL is mean ± standard error over seeds (t in brackets). Reproduce with
 - **trending:** naive h = 1 loses about 6,300 per run against the drift.
   Quoting wider is what helps there (see `tune-naive` in the README), which
   is the point of having a tuned baseline.
+- **Obligation threshold** *(M6 review)*: `obligation.min_presence = 0.50`,
+  anchored to MiFID II RTS 8, Commission Delegated Regulation (EU) 2017/578,
+  Art. 1. A firm must sign a market making agreement when, on at least half
+  the trading days in a month, it "post[s] firm, simultaneous two-way quotes
+  of comparable size and competitive prices" and "deal[s] on [its] own account
+  … for at least 50 % of the daily trading hours of continuous trading …,
+  excluding opening and closing auctions".
+  - Sources: https://www.legislation.gov.uk/eur/2017/578, EUR-Lex CELEX
+    32017R0578, and the FCA Handbook copy
+    (https://www.handbook.fca.org.uk/techstandards/MIFID-MIFIR/2017/reg_del_2017_578_oj/005.html).
+  - **Not verified against the official text:** those pages could not be
+    fetched from this environment, and the wording comes from search-engine
+    excerpts of them.
+  - The 50% sits in Art. 1(b), the trading-hours limb. We use it as a
+    per-session presence floor, by analogy and not as legal equivalence.
+  - `max_spread_ticks = 6` is a venue-style rule with no regulatory source.
+    The flatten-window exclusion and the 95%-of-runs bar are unchanged.
+  - Neither the threshold nor the bar was moved to make a strategy pass.
 - **Bench budget:** the default `make run` (2 naive variants × 5 regimes ×
   100 eval seeds × 2 fee schedules = 2,000 sessions) builds and runs in
   36.8 s from a no-cache build on a 12-core laptop (pulls excluded). The bench
-  alone takes 47.7 s on 2 vCPUs (`docker run --cpus=2`).
+  alone takes 47.7 s on 2 vCPUs (`docker run --cpus=2`). M7 (3 strategies, 3,000 sessions): 12.8 s
+  on 12 threads, 50.1 s on 2 vCPUs.

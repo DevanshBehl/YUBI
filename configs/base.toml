@@ -41,8 +41,8 @@ mm_latency = 2                   # steps; MUST be >= traders.sniper.latency
 markout_horizons = [1, 10, 50]   # steps
 
 [obligation]                     # §7.1, every MM strategy; measured after warmup, before flatten
-min_presence = 0.90              # fraction of steps with both sides quoted ...
-max_spread_ticks = 6             # ... own spread <= 6 ticks ...
+min_presence = 0.50              # fraction of steps with both sides quoted (MiFID II RTS 8 Art. 1: 50%) ...
+max_spread_ticks = 6             # ... own spread <= 6 ticks (venue rule) ...
 min_size_lots = 1                # ... and >= 1 lot per side
 min_met_rate = 0.95              # summary: FAILING in a regime if < 95% of runs meet it
 
@@ -54,12 +54,14 @@ post_only = true
 
 [naive]
 half_spread = 2.0                # ticks: the untuned `naive`
-tune_grid = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]  # `tune-naive` grid (ticks), tuning seeds only
-tuned_half_spread = 5.0          # `naive_tuned`: frozen from `tune-naive` (global; grid edge, see README)
+tune_grid = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0]  # `tune-naive` grid (ticks), tuning seeds only
+tuned_half_spread = 2.5          # `naive_tuned`: frozen from `tune-naive` (lexicographic, see README)
 
 [avellaneda]
 variant = "as"                   # "as" (finite horizon) | "glft" (infinite horizon)
-gamma = 0.01                     # risk aversion
+gamma = 0.0001                   # risk aversion, 1/(tick·lot): global, frozen from `tune-as`
+gamma_grid = [0.0001, 0.0003, 0.001, 0.003, 0.01]   # `tune-as` grid, tuning seeds only
+obligation_clamp = true          # clamp total spread to obligation.max_spread_ticks, centred on r
 
 [estimators]
 sigma_prior = 1.5                # ticks/√s

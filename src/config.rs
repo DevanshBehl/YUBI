@@ -255,8 +255,14 @@ pub enum AsVariant {
 #[serde(deny_unknown_fields)]
 pub struct AvellanedaConfig {
     pub variant: AsVariant,
-    /// Risk aversion γ (1/(tick·lot)).
+    /// Risk aversion γ (1/(tick·lot)): ONE global value, frozen from
+    /// `tune-as` on tuning seeds (M6 review: no per-regime γ).
     pub gamma: f64,
+    /// Grid searched by `tune-as`.
+    pub gamma_grid: Vec<f64>,
+    /// Clamp the total quoted spread to `obligation.max_spread_ticks`,
+    /// centred on the reservation price (§7.1 compliance; M6 review).
+    pub obligation_clamp: bool,
 }
 
 /// Online estimators (§5.3).
@@ -652,6 +658,17 @@ impl BaseConfig {
             "naive.half_spread must be finite and >= 0.5",
         );
         p.pos("avellaneda.gamma", self.avellaneda.gamma);
+        p.req(
+            !self.avellaneda.gamma_grid.is_empty(),
+            "avellaneda.gamma_grid must not be empty",
+        );
+        for &g in &self.avellaneda.gamma_grid {
+            p.pos("avellaneda.gamma_grid[]", g);
+        }
+        p.req(
+            self.obligation.max_spread_ticks >= m.min_spread_ticks,
+            "obligation.max_spread_ticks must be >= mm.min_spread_ticks",
+        );
 
         let est = &self.estimators;
         p.pos("estimators.sigma_prior", est.sigma_prior);

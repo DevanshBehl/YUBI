@@ -20,6 +20,7 @@ commands:
   bench                    strategies x regimes x eval seeds x fee cases
                            -> out/{results.csv,summary.md,latency.csv}
   tune-naive               grid-search naive's half-spread on tuning seeds
+  tune-as                  pick A–S's global gamma on tuning seeds
   calibrate                environment statistics (docs/CALIBRATION.md)
   replay <file.cmds>       rebuild the engine from a recorded stream (milestone 10)
 
@@ -168,23 +169,59 @@ fn tune(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
         base.bench.n_tune
     );
     print!("{}", r.table);
-    match r.best {
-        Some(h) => {
-            println!(
-                "\nglobal choice (max mean PnL@V over tuning regimes, obligation met in every \
-                 tuning regime): half-spread = {h}"
-            );
-            println!("freeze in configs/base.toml: [naive] tuned_half_spread = {h:.1}");
-            if (h - base.naive.tuned_half_spread).abs() > 1e-9 {
-                println!(
-                    "NOTE: configured tuned_half_spread = {} differs from the search result",
-                    base.naive.tuned_half_spread
-                );
-            }
-        }
-        None => {
-            println!("\nNO half-spread in the grid meets the obligation in every tuning regime")
-        }
+    println!(
+        "\nglobal choice (lexicographic: most tuning regimes meeting the obligation, then \
+         max mean PnL@V): half-spread = {} (obligation met in {}/{} tuning regimes)",
+        r.best, r.regimes_met.0, r.regimes_met.1
+    );
+    println!(
+        "freeze in configs/base.toml: [naive] tuned_half_spread = {:.1}",
+        r.best
+    );
+    if (r.best - base.naive.tuned_half_spread).abs() > 1e-9 {
+        println!(
+            "NOTE: configured tuned_half_spread = {} differs from the search result",
+            base.naive.tuned_half_spread
+        );
+    }
+    println!("{:.1} s", started.elapsed().as_secs_f64());
+    ExitCode::SUCCESS
+}
+
+/// Pick A–S's single global γ on the tuning regimes and TUNING seeds, with
+/// the same lexicographic objective as `tune-naive` (M6 review).
+fn tune_as(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
+    let tuning: Vec<RunConfig> = runs.iter().filter(|r| !r.regime.heldout).cloned().collect();
+    let seeds: Vec<u64> = (0..base.bench.n_tune).collect();
+    let started = std::time::Instant::now();
+    let r = yubi_mm::bench::tune_global(
+        &tuning,
+        "as",
+        "gamma",
+        &base.avellaneda.gamma_grid,
+        &seeds,
+        base.bench.threads,
+        |c, g| c.base.avellaneda.gamma = g,
+    );
+    println!(
+        "A–S PnL@V (mean ± 95% CI) on tuning seeds 0..{}, base fees; held-out regime excluded\n",
+        base.bench.n_tune
+    );
+    print!("{}", r.table);
+    println!(
+        "\nglobal choice (lexicographic: most tuning regimes meeting the obligation, then \
+         max mean PnL@V): gamma = {} (obligation met in {}/{} tuning regimes)",
+        r.best, r.regimes_met.0, r.regimes_met.1
+    );
+    println!(
+        "freeze in configs/base.toml: [avellaneda] gamma = {}",
+        r.best
+    );
+    if (r.best - base.avellaneda.gamma).abs() > 1e-12 {
+        println!(
+            "NOTE: configured gamma = {} differs from the search result",
+            base.avellaneda.gamma
+        );
     }
     println!("{:.1} s", started.elapsed().as_secs_f64());
     ExitCode::SUCCESS
@@ -267,7 +304,7 @@ fn main() -> ExitCode {
         }
     };
     match a.command.as_str() {
-        "validate" | "bench" | "run" | "replay" | "calibrate" | "tune-naive" => {
+        "validate" | "bench" | "run" | "replay" | "calibrate" | "tune-naive" | "tune-as" => {
             println!(
                 "configs OK: base + {} regimes [{}]",
                 runs.len(),
@@ -299,6 +336,7 @@ fn main() -> ExitCode {
                 "run" => run_once(&a),
                 "calibrate" => calibrate(&runs),
                 "tune-naive" => tune(&base, &runs),
+                "tune-as" => tune_as(&base, &runs),
                 _ => {
                     let _ = &a.positional;
                     println!("`{}` is not implemented yet (see spec §12)", a.command);

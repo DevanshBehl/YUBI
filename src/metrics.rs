@@ -200,6 +200,7 @@ impl MmTracker {
         min_presence: f64,
         totals: Totals,
         env: EnvStats,
+        agent: crate::agent::AgentReport,
     ) -> RunResult {
         let (spread_pnl, adverse_pnl, inventory_pnl) = self.decompose(decomp_h, totals.v_close);
         let presence = if self.obl_steps == 0 {
@@ -264,6 +265,7 @@ impl MmTracker {
             obligation_met: self.obl_steps > 0 && presence >= min_presence,
             kill_step: self.kill.map(|k| k.0),
             kill_reason: self.kill.map(|k| k.1),
+            agent,
             public_trades: totals.public_trades,
             v_close: totals.v_close,
             env,
@@ -419,6 +421,8 @@ pub struct RunResult {
     pub obligation_met: bool,
     pub kill_step: Option<u64>,
     pub kill_reason: Option<&'static str>,
+    /// Strategy diagnostics (A–S: clamp rate, estimator provenance, σ̂, k̂).
+    pub agent: crate::agent::AgentReport,
     pub public_trades: u64,
     pub v_close: f64,
     pub env: EnvStats,
@@ -449,6 +453,9 @@ pub fn csv_header(horizons: &[u64]) -> String {
         ",quotes,messages,gate_rejects,engine_rejects,warmup_dropped,first_quote_step,public_trades,v_close",
     );
     h.push_str(",presence_pct,quoted_spread,obligation_met,kill_step,kill_reason");
+    h.push_str(
+        ",clamp_pct,src_prior_pct,src_public_pct,src_blend_pct,src_own_pct,sigma_hat,k_hat,a_hat",
+    );
     h.push_str(
         ",warmup_timeout,env_spread_median,env_one_sided_pct,env_mid_v_abs,env_stale_pct,\
          env_public_lots,env_mm_share_pct,env_informed_taker_pct",
@@ -507,6 +514,19 @@ impl RunResult {
             u8::from(r.obligation_met),
             r.kill_step.map_or(String::new(), |x| x.to_string()),
             r.kill_reason.unwrap_or("")
+        );
+        let g = &r.agent;
+        let _ = write!(
+            s,
+            ",{},{},{},{},{},{},{},{}",
+            f(g.clamp_pct),
+            f(g.source_pct[0]),
+            f(g.source_pct[1]),
+            f(g.source_pct[2]),
+            f(g.source_pct[3]),
+            f(g.sigma_mean),
+            f(g.k_mean),
+            f(g.a_mean)
         );
         let e = &r.env;
         let _ = write!(

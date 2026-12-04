@@ -6,7 +6,9 @@
 //! field for the hidden fundamental `V`**, and the builder in `sim` takes no
 //! fundamental argument. `tests/market_view.rs` pins both facts.
 
+pub mod avellaneda;
 pub mod naive;
+pub mod quoting;
 
 use crate::engine::{
     MarketStatus, OrderId, OrderRequest, Price, Qty, RequestId, RestingOrder, Side,
@@ -34,6 +36,34 @@ pub trait Agent {
     /// risk gate's kill switch halts on it (§7); `None` never halts.
     fn toxicity(&self) -> Option<f64> {
         None
+    }
+    /// End-of-run diagnostics for `results.csv` (NaN where not applicable).
+    fn report(&self) -> AgentReport {
+        AgentReport::default()
+    }
+}
+
+/// Strategy diagnostics per run, over the steps the strategy quoted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AgentReport {
+    /// % of quoting steps where the §7.1 compliance clamp bound.
+    pub clamp_pct: f64,
+    /// % of quoting steps whose (A, k) came from prior, public, blend, own.
+    pub source_pct: [f64; 4],
+    pub sigma_mean: f64,
+    pub k_mean: f64,
+    pub a_mean: f64,
+}
+
+impl Default for AgentReport {
+    fn default() -> Self {
+        AgentReport {
+            clamp_pct: f64::NAN,
+            source_pct: [f64::NAN; 4],
+            sigma_mean: f64::NAN,
+            k_mean: f64::NAN,
+            a_mean: f64::NAN,
+        }
     }
 }
 
@@ -113,6 +143,10 @@ pub fn build_strategy(
 ) -> Result<Box<dyn Agent>, String> {
     match name {
         "naive" => Ok(Box::new(naive::NaiveMM::new(cfg))),
+        "as" => match cfg.avellaneda.variant {
+            crate::config::AsVariant::As => Ok(Box::new(avellaneda::AvellanedaStoikov::new(cfg))),
+            other => Err(format!("avellaneda.variant {other:?} is not implemented")),
+        },
         "naive_tuned" => Ok(Box::new(naive::NaiveMM::with_half_spread(
             cfg,
             "naive_tuned",

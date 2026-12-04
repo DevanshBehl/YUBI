@@ -190,22 +190,28 @@ Symmetric quotes at `mid ± h` ticks, fixed size, requoted every step. No skew. 
 
 ### 5.2 `AvellanedaStoikov` (main)
 
-Finite horizon = session end, with `τ = (T − t)·dt`:
+Finite horizon with `τ = (T − t)·dt`, where **T is the start of the flatten window** *(M6 review)*: after it the MM only reduces (§4.1), and `τ = 0`:
 - reservation price `r = s − q·γ·σ²·τ`
 - total spread `δ = γ·σ²·τ + (2/γ)·ln(1 + γ/k)`
 - `bid = r − δ/2`, `ask = r + δ/2`
 
-`s` is the mid in ticks, `q` is inventory in lots, `σ` is the price volatility in ticks per √second, and `k` is the fill-intensity decay per tick. Optional variant `glft` (infinite horizon, Guéant–Lehalle–Fernandez-Tapia closed form). **Verify the formula against the paper before implementing.**
+`s` is the mark mid in ticks (§6), `q` is inventory in lots, `σ` is the price volatility in ticks per √second, `k` is the fill-intensity decay per tick, and `γ` is in 1/(tick·lot). Optional variant `glft` (infinite horizon, Guéant–Lehalle–Fernandez-Tapia closed form): **not implemented**; selecting it is a config error. **Verification:** the formulas match the standard statement of Avellaneda & Stoikov (2008), *Quantitative Finance* 8(3), and their limits are tested (`tests/strategy_props.rs`): `r = s` at `q = 0`; `r` strictly decreasing in `q`; `δ` increasing in `σ`; at `τ = 0`, `δ = (2/γ)ln(1 + γ/k)`, independent of `σ`. The paper's PDF could not be fetched from this environment to re-check equation numbers, so none are cited.
+
+**Implementation choices (M7):**
+- **Obligation clamp** (deliberate, M6 review; `avellaneda.obligation_clamp = true`): a rounded spread wider than `obligation.max_spread_ticks` becomes the `max_spread`-tick integer window whose centre is nearest `r`. After a touch shift (§5.4) the other side is pulled in, so the width never exceeds the limit. This trades model optimality for §7.1 compliance. The per-run share of quoting steps where it binds is `clamp_pct`.
+- **γ:** one global value, chosen by `tune-as` over `avellaneda.gamma_grid` on the tuning regimes and tuning seeds with the same lexicographic objective as the naive baseline (§8). No per-regime γ.
+- Order handling is the shared `agent::quoting::Quoter` (§5.4). After a kill switch trip, A–S stops quoting (like naive).
 
 ### 5.3 Online estimators (`estimators.rs`, no lookahead, MUST be causal)
 
-- **σ:** EWMA of `(Δmid)²/dt` with a configurable half-life. Floor at `σ_min`.
+- **σ:** EWMA of `(Δmid)²/dt` with a configurable half-life. Floor at `σ_min`. *(M7)* The mid is the §6 mark mid, so bid–ask bounce and jumps are included in σ̂ (calm: σ̂ ≈ 1.01 against a true σ of 1.0; volatile: 4.1 against √(σ² + λ_j·σ_j²) ≈ 4.4). The estimators update from Open, warmup included.
 - **k, A** *(changed at M1 review)*: `λ(δ) = A·e^(−kδ)` comes from two causal sources, blended.
   1. **Public-trade seed (from Open, during warmup and after).** For every public taker trade, measure the depth it reached relative to the **pre-trade mid**, in ticks (`δ = |worst fill price − mid_before|`). Bin δ by tick; with EWMA decay, the rate of trades reaching depth **≥ δ** per second gives `λ_pub(δ)`, and a weighted least-squares fit of `ln λ_pub(δ)` on δ gives `(A_pub, k_pub)`.
   2. **Own fills (once the MM quotes).** Bin the MM's own quote distance from mid by tick, track quoted time and fill counts per bin with EWMA decay, and fit `ln(rate)` on δ the same way to get `(A_own, k_own)`.
   - **Blend:** `w = min(1, own_fills / min_fills)`; `k = (1 − w)·k_pub + w·k_own`, and likewise for `ln A`.
   - **Fallback:** if a fit fails (fewer than two populated bins, a non-negative slope, or a non-finite result), that source is replaced by the config priors `(a_prior, k_prior)`. `k` is always clamped to `[k_min, k_max]`.
   - **Provenance:** each step records which source drove the estimate (`prior`, `public`, `blend`, `own`) and `w`; the run reports the share of quoting steps under each, for the report.
+  - *(M7)* The view does not group fills by taker order, so for the public seed all of one step's trades on the same taker side count as one event, at their worst price, with `mid_before` = the previous step's mark mid. Own-fill exposure uses the MM's quotes resting *into* each step's deliveries, at distances from the same `mid_before`.
 
 ### 5.4 Rounding and quote sanity (MUST, these are invariants)
 
@@ -281,7 +287,13 @@ Layer 1 checks the gate against a reference model under 512 random op streams. L
 
 ### 7.1 Market-maker obligations *(M5 review)*
 
-These apply to **every** MM strategy (`[obligation]` in `base.toml`). A step counts as *present* when the MM has both sides resting, each with ≥ `min_size_lots` (1), and its own spread (best own ask − best own bid) is ≤ `max_spread_ticks` (6). Presence is measured over the Open steps after warmup and **before flatten mode**: flatten is one-sided by design (§4.1), so it is excluded. Quote pulling by the toxicity layer and a kill switch trip are not excused; they count as absence. A run **meets** the obligation when presence ≥ `min_presence` (90%).
+These apply to **every** MM strategy (`[obligation]` in `base.toml`). A step counts as *present* when the MM has both sides resting, each with ≥ `min_size_lots` (1), and its own spread (best own ask − best own bid) is ≤ `max_spread_ticks` (6, a venue-style spread rule). Presence is measured over the Open steps after warmup and **before flatten mode**: flatten is one-sided by design (§4.1), so it is excluded. Quote pulling by the toxicity layer and a kill switch trip are not excused; they count as absence. A run **meets** the obligation when presence ≥ `min_presence`.
+
+**`min_presence = 0.50`** *(M6 review)* is anchored to EU MiFID II **RTS 8**, Commission Delegated Regulation (EU) 2017/578 (market making agreements and schemes), **Article 1**. An investment firm pursuing a market making strategy must sign a market making agreement where, during at least half of the trading days over a one-month period, it *"(a) post[s] firm, simultaneous two-way quotes of comparable size and competitive prices"* and *"(b) deal[s] on [its] own account in at least one financial instrument on one trading venue for at least 50 % of the daily trading hours of continuous trading at the respective trading venue, excluding opening and closing auctions"*.
+
+Caveats:
+- **Source of the wording:** the quotes match the EUR-Lex (CELEX 32017R0578) text and the FCA Handbook copy as excerpted by a search engine. The official pages could not be fetched from this environment, so the wording is not checked against the official text.
+- **Where the 50% sits:** in Article 1, not Article 2. The 50% is attached to the trading-hours condition, which is read together with the two-way-quote condition. We use it as a per-session presence floor on firm two-way quotes. This is an analogy (our session is one continuous-trading period; there is no monthly "half of the trading days" test), not a claim of legal equivalence. Article 2 sets out what the agreement must contain, with the presence obligations themselves left to the venue.
 
 Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread when two-sided), `obligation_met`, `kill_step` and `kill_reason`. The summary marks a strategy **FAILING** in any regime where fewer than `min_met_rate` (95%) of its runs met the obligation, regardless of PnL. `tune-naive` searches only half-spreads that meet the obligation in every tuning regime.
 
@@ -305,7 +317,7 @@ Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread 
 - Seeds `0..N_tune` are used for any manual tuning. Report on **disjoint seeds** `1000..1000+N_eval`, plus `heldout_flash`.
 - Parallelize runs with `std::thread::scope`, and collect results sorted by `(strategy, regime, seed)` so the output is deterministic.
 - **Statistics:** mean ± 95% CI (t-distribution) per metric. **Paired** difference vs `bench.baseline` on the same seed, with a paired t-statistic and win rate (ties count ½).
-- **Baseline** *(M4 review)*: `naive_tuned`, the naive quoter with its half-spread grid-searched over `naive.tune_grid` ({1..5} ticks) by `tune-naive` on the **tuning** regimes and **tuning seeds** only, and frozen in `naive.tuned_half_spread`. One global value (maximising PnL@V averaged over the tuning regimes), not per regime: a per-regime value would give the baseline regime knowledge no strategy has, and none exists for the held-out regime. The untuned `naive` (h = 2) is still reported.
+- **Baseline** *(M4 review; objective M6 review)*: `naive_tuned`, the naive quoter with its half-spread grid-searched over `naive.tune_grid` ({1.0, 1.5, …, 5.0} ticks; fractional h quotes `floor(mid − h)`, `ceil(mid + h)`) by `tune-naive` on the **tuning** regimes and **tuning seeds** only, and frozen in `naive.tuned_half_spread`. One global value, chosen **lexicographically**: (i) the most tuning regimes where the §7.1 obligation is met (≥ 95% of runs), then (ii) the highest PnL@V averaged over the tuning regimes. Not per regime: a per-regime value would give the baseline regime knowledge no strategy has, and none exists for the held-out regime. If the baseline FAILS the obligation in a regime, it stays the baseline there, marked FAILING. The untuned `naive` (h = 2) is still reported. A–S's γ is chosen the same way (`tune-as`, §5.2).
 - **Sizing** *(M4 review)*: 100 eval seeds per regime (`1000..1100`), 50 tuning seeds, a 5,000-step (500 s) open session, base fees and every fee case; the held-out regime is reported in its own section.
 - **Outputs:** `out/results.csv` (one row per run), `out/summary.md` (the tables pasted into SUBMISSION.md) and `out/latency.csv`, plus a printed summary table on stdout.
 

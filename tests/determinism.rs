@@ -19,7 +19,7 @@ fn csv(seeds: Vec<u64>, threads: usize) -> String {
         .collect();
     let plan = Plan {
         configs: &configs,
-        strategies: vec!["naive".into(), "naive_tuned".into()],
+        strategies: vec!["naive".into(), "naive_tuned".into(), "as".into()],
         seeds,
         fee_schedules: fee_schedules(&base).unwrap(),
         threads,
@@ -42,8 +42,8 @@ fn same_seed_gives_byte_identical_results_csv_on_any_thread_count() {
     assert_eq!(hash(&a), hash(&b));
     assert_eq!(a, b);
     assert_eq!(a, c, "results depend on the thread count");
-    // 2 regimes × 2 strategies × 2 seeds × 2 fee schedules, plus the header.
-    assert_eq!(a.lines().count(), 1 + 2 * 2 * 2 * 2);
+    // 2 regimes × 3 strategies × 2 seeds × 2 fee schedules, plus the header.
+    assert_eq!(a.lines().count(), 1 + 2 * 3 * 2 * 2);
 }
 
 #[test]

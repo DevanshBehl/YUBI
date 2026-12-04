@@ -654,6 +654,10 @@ impl<'a> Simulation<'a> {
         let env = self.env.finish(self.warmup.timed_out());
         self.tracker.kill = self.gate.killed().map(|(t, r)| (t, r.as_str()));
         let latency = self.tracker.latency();
+        let agent_report = match &self.participants[MM].who {
+            Who::Mm(a) => a.report(),
+            Who::Trader(_) => crate::agent::AgentReport::default(),
+        };
         let result = self.tracker.finish(
             id,
             &s.markout_horizons,
@@ -662,6 +666,7 @@ impl<'a> Simulation<'a> {
             self.cfg.base.obligation.min_presence,
             totals,
             env,
+            agent_report,
         );
         SessionOutput {
             result,

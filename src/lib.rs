@@ -7,6 +7,7 @@ pub mod agent;
 pub mod bench;
 pub mod config;
 pub mod engine;
+pub mod estimators;
 pub mod ledger;
 pub mod metrics;
 pub mod risk;

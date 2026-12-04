@@ -112,3 +112,16 @@ the diagnosis and the fix (spec §11).
   Replace as risk-adding, and it required a no-op Replace in flatten mode to
   strictly reduce. Mutation check afterwards: 8 of 8 planted gate bugs and
   the "no cancel-all on trip" simulator bug are caught.
+
+## 7. Strategy property suite missed the A–S horizon (M7)
+
+- **What happened:** the first `tests/strategy_props.rs` passed, and then I
+  planted 7 mutants. Six were caught: skew sign, σ dropped from δ, rounding
+  instead of floor, no pull-in after a touch shift, an off-centre clamp, and
+  the clamp flag ignored. **`τ` measured to the session end instead of to the
+  flatten-window start survived.** The formula properties take `τ` as an
+  input, so nothing checked how the agent computes it.
+- **Fix:** `horizon_ends_at_the_flatten_window`. With q = 20 and a large γ,
+  quotes one step before flatten must centre on the mid, and quotes 1,000
+  steps earlier must skew well below it. The surviving mutant now fails.
+

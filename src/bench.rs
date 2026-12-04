@@ -348,6 +348,7 @@ fn metrics() -> Vec<Metric> {
         ("max DD@V", 0, |r| r.max_dd_v),
         ("presence %", 1, |r| r.presence_pct),
         ("own spread", 2, |r| r.quoted_spread),
+        ("clamp %", 1, |r| r.agent.clamp_pct),
     ]
 }
 
@@ -563,90 +564,86 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
 // ---------------------------------------------------------------------------
 
 pub struct TuneResult {
-    /// Global choice: maximises PnL@V averaged over the tuning regimes among
-    /// the half-spreads that meet the obligation (met rate ≥
-    /// `obligation.min_met_rate`) in EVERY tuning regime. `None` if none does.
-    pub best: Option<f64>,
+    /// Global choice, lexicographic (M6 review): (i) the most tuning regimes
+    /// where the obligation is met (met rate ≥ `obligation.min_met_rate`),
+    /// then (ii) the highest PnL@V averaged over the tuning regimes.
+    pub best: f64,
+    /// Regimes where the chosen value meets the obligation, of the total.
+    pub regimes_met: (usize, usize),
     pub table: String,
 }
 
-/// Grid-search naive's half-spread over `grid` on `configs` (tuning regimes,
-/// never the held-out one) × `seeds` (tuning seeds), base fees, subject to
-/// the §7.1 obligation.
-pub fn tune_naive(
+/// Grid-search one global parameter of `strategy` over `grid` on `configs`
+/// (tuning regimes, never the held-out one) × `seeds` (tuning seeds), base
+/// fees, with the lexicographic objective of [`TuneResult`]. `set` writes a
+/// grid value into a config.
+pub fn tune_global(
     configs: &[RunConfig],
+    strategy: &str,
+    param: &str,
     grid: &[f64],
     seeds: &[u64],
     threads: usize,
+    set: impl Fn(&mut RunConfig, f64) + Sync,
 ) -> TuneResult {
     let mut jobs = Vec::new();
     for c in configs {
-        assert!(
-            !c.regime.heldout,
-            "tune-naive must not see the held-out regime"
-        );
-        for &h in grid {
+        assert!(!c.regime.heldout, "tuning must not see the held-out regime");
+        for &x in grid {
             let mut c = c.clone();
-            c.base.naive.half_spread = h;
+            set(&mut c, x);
             jobs.push(c);
         }
     }
     let min_met = configs[0].base.obligation.min_met_rate;
-    // (PnL@V CI, obligation met rate) per (regime, h).
+    // (PnL@V CI, obligation met rate) per (regime, grid point).
     let cells: Vec<(Ci, f64)> = par_map(&jobs, 1, |c| {
         let rows = par_map(seeds, threads, |&s| {
-            run_one(c, "naive", s).expect("valid config")
+            run_one(c, strategy, s).expect("valid config")
         });
         let refs: Vec<&RunResult> = rows.iter().collect();
         (Ci::of(rows.iter().map(|r| r.pnl_v)), met_rate(&refs))
     });
     let at = |ri: usize, hi: usize| cells[ri * grid.len() + hi];
     let nr = configs.len();
-    let feasible = |hi: usize| (0..nr).all(|ri| at(ri, hi).1 >= min_met);
+    let n_met = |hi: usize| (0..nr).filter(|&ri| at(ri, hi).1 >= min_met).count();
     let pooled = |hi: usize| (0..nr).map(|ri| at(ri, hi).0.mean).sum::<f64>() / nr as f64;
     let argmax = |cands: Vec<usize>, f: &dyn Fn(usize) -> f64| {
         cands.into_iter().max_by(|&a, &b| f(a).total_cmp(&f(b)))
     };
     let all: Vec<usize> = (0..grid.len()).collect();
-    let best = argmax(
-        all.iter().copied().filter(|&h| feasible(h)).collect(),
-        &pooled,
-    );
+    let best = all
+        .iter()
+        .copied()
+        .max_by(|&a, &b| {
+            n_met(a)
+                .cmp(&n_met(b))
+                .then(pooled(a).total_cmp(&pooled(b)))
+        })
+        .expect("non-empty grid");
 
-    let mut t = String::from("| half-spread |");
+    let mut t = format!("| {param} |");
     for c in configs {
         let _ = write!(t, " {} |", c.regime.name);
     }
-    t.push_str(" mean over regimes | feasible |\n|---|");
+    t.push_str(" mean over regimes | regimes met |\n|---|");
     for _ in configs {
         t.push_str("---|");
     }
     t.push_str("---|---|\n");
-    for (hi, &h) in grid.iter().enumerate() {
-        let _ = write!(
-            t,
-            "| {h}{} |",
-            if Some(hi) == best {
-                " **(chosen)**"
-            } else {
-                ""
-            }
-        );
+    for (hi, &x) in grid.iter().enumerate() {
+        let chosen = if hi == best { " **(chosen)**" } else { "" };
+        let _ = write!(t, "| {x}{chosen} |");
         for ri in 0..nr {
             let (ci, met) = at(ri, hi);
             let _ = write!(t, " {} (met {:.0}%) |", ci.fmt(0), 100.0 * met);
         }
-        let _ = writeln!(
-            t,
-            " {:.0} | {} |",
-            pooled(hi),
-            if feasible(hi) { "yes" } else { "no" }
-        );
+        let _ = writeln!(t, " {:.0} | {}/{nr} |", pooled(hi), n_met(hi));
     }
     let _ = writeln!(t, "\nPer-regime optima (context only; not used):\n");
     let _ = writeln!(
         t,
-        "| regime | best h, unconstrained | best h, obligation met in that regime |\n|---|---|---|"
+        "| regime | best {param}, unconstrained | best {param}, obligation met in that regime |\n|---|---|---|"
     );
     for (ri, c) in configs.iter().enumerate() {
         let un = argmax(all.clone(), &|hi| at(ri, hi).0.mean);
@@ -661,9 +658,28 @@ pub fn tune_naive(
         let _ = writeln!(t, "| {} | {} | {} |", c.regime.name, show(un), show(con));
     }
     TuneResult {
-        best: best.map(|hi| grid[hi]),
+        best: grid[best],
+        regimes_met: (n_met(best), nr),
         table: t,
     }
+}
+
+/// naive's half-spread (§5.1, M6 review).
+pub fn tune_naive(
+    configs: &[RunConfig],
+    grid: &[f64],
+    seeds: &[u64],
+    threads: usize,
+) -> TuneResult {
+    tune_global(
+        configs,
+        "naive",
+        "half-spread",
+        grid,
+        seeds,
+        threads,
+        |c, h| c.base.naive.half_spread = h,
+    )
 }
 
 // ---------------------------------------------------------------------------
