@@ -1,0 +1,48 @@
+# Regime: volatile. Units: ticks, seconds (rates are per second), steps (latency).
+name = "volatile"
+heldout = false
+
+[fundamental]
+mu = 0.0                          # drift, ticks/s
+sigma = 3.0                       # ticks/√s
+jump_rate = 0.1                   # jumps/s
+jump_sigma = 10.0                  # ticks
+
+[traders.liquidity_provider]
+count = 10
+latency = 1
+offset_mean = 3.0                # ticks from V, exponential
+p_cancel = 0.05
+orders_per_step = 0.3
+size_p = 0.3                     # size = 1 + Geometric(p)
+max_resting = 10
+
+[traders.noise]
+count = 5
+latency = 1
+rate = 0.5                        # orders/s per trader
+size_p = 0.4
+buy_prob = 0.5
+
+[traders.informed]
+count = 1
+latency = 1
+sigma_signal = 1.0             # ticks
+theta = 3.0                      # ticks of edge required
+size = 3
+participation = 0.2
+
+[traders.momentum]
+count = 2
+latency = 1
+halflife_s = 5.0
+threshold = 0.3                  # ticks/step
+size = 2
+cooldown_steps = 20
+
+[traders.sniper]
+count = 2
+latency = 1                      # <= sim.mm_latency
+jump_threshold = 3.0             # ticks
+min_edge = 1.0                   # ticks
+max_size = 10

@@ -1,0 +1,318 @@
+# Yubi Challenge, Problem 3: Adversarial Market-Making Agent (Build Spec)
+
+> **For Claude Code.** This is the build spec for a new Rust repo. It reuses the *design* of the Atlas matching engine (`wallet/services/matching`) but none of its infrastructure. Build it in the milestone order in §12. Anything marked **MUST** is an evaluation requirement. Don't deviate from it without asking. Keep a running `AI_LOG.md` (see §11).
+
+---
+
+## 0. What we're building and how it's graded
+
+The deliverable is a deterministic, in-process market simulator: a limit-order-book exchange plus a population of trader agents. It also includes a market-making agent that quotes both sides profitably while defending against adverse selection, and a benchmark harness that proves it statistically.
+
+Grading weights (from the brief):
+
+| Criterion | Weight | What it means for this codebase |
+|---|---|---|
+| Correctness & invariants | 35% | Property tests on the engine, ledger, risk gate and strategy; no invariant ever violated under stress |
+| Engineering rigour | 25% | Clean modules, pinned build, one-command run, documented |
+| Quant depth | 20% | Avellaneda–Stoikov vs. a naive baseline across seeds and regimes, with confidence intervals and paired tests |
+| Defence | 20% | Every parameter in config; every formula explainable |
+
+The brief's **hard rules (MUST):**
+- `make run` builds the image from scratch and runs end to end on sample data in **≤ 3 min**, *including* the build.
+- Dependencies are strictly pinned: commit `Cargo.lock`, use `--locked` and a pinned toolchain.
+- No hardcoded or overfitted logic. Results are reported on **held-out seeds and a held-out regime**.
+- Repo layout: `README.md`, `SUBMISSION.md`, `Dockerfile`, `src/`, `tests/` at the root (folder name `yubi-challenge-<name>`).
+
+---
+
+## 1. Explicitly out of scope (do NOT port from Atlas)
+
+Atlas has HTTP/axum, Ed25519 auth, the Redis Stream, the WAL/fsync journal, snapshots, failover/epochs, the lookup index and tokio. **None of it goes in.** It doesn't serve the grading and it would blow the 3-minute build. The engine is a library called synchronously by the simulator. **No `tokio`, `axum`, `redis` or crypto crates.**
+
+Also out: stop, iceberg and GTD orders, multi-market support, and fees as a separate settlement service (fees are applied in the ledger, §6).
+
+---
+
+## 2. Crate layout
+
+Single crate at the repo root.
+
+```
+Cargo.toml  Cargo.lock  rust-toolchain.toml  Makefile  Dockerfile
+configs/
+  base.toml                 # engine, ledger, risk, strategy defaults
+  regimes/{calm,trending,volatile,toxic}.toml   # tuning regimes
+  regimes/heldout_flash.toml                    # NEVER used for tuning
+src/
+  main.rs                   # CLI: run | bench | replay
+  lib.rs
+  config.rs                 # serde+toml, validated at load
+  engine/{mod.rs, types.rs, book.rs}            # CLOB (§3)
+  sim/{mod.rs, fundamental.rs, latency.rs, traders.rs, session.rs}  # (§4)
+  agent/{mod.rs, naive.rs, avellaneda.rs, estimators.rs, toxicity.rs} # (§5)
+  risk.rs                   # pre-trade gate + kill switch (§7)
+  ledger.rs                 # cash/inventory/fees/PnL (§6)
+  metrics.rs                # markouts, Sharpe, drawdown, CI, paired tests (§8)
+  bench.rs                  # seeds × regimes × strategies runner (§8)
+tests/
+  engine_props.rs  ledger_props.rs  risk_props.rs  strategy_props.rs
+  determinism.rs   adversarial.rs   golden.rs
+benches/engine.rs           # criterion (dev-only)
+```
+
+**Dependencies (MUST stay this small):** `rand = "0.8"`, `rand_chacha = "0.3"`, `rand_distr = "0.4"`, `serde` (derive), `toml`. Dev-only: `proptest`, `criterion`. Use exact versions (`=x.y.z`) in `Cargo.toml`.
+
+Use **ChaCha8Rng** everywhere. It is reproducible across platforms and versions, unlike `StdRng`. Use parallelism only via `std::thread::scope` in the bench runner, with no rayon.
+
+---
+
+## 3. Matching engine (port the Atlas design and fix its bugs)
+
+### 3.1 Keep from Atlas (proven design)
+
+- **Integer fixed-point only. No floats in `engine/` or `ledger.rs`.** Simplification: **price is `u64` ticks and qty is `u64` lots**, so tick and lot violations are impossible by construction. Strategy floats are rounded at the boundary (§5.4).
+- The same structures:
+  - Each side ladder is `BTreeMap<Price, Level>`.
+  - Each `Level` is `{ queue: VecDeque<OrderId>, total_qty: u128 }`.
+  - The book also keeps `orders: HashMap<OrderId, RestingOrder>` for lookup by id.
+- **Price-time FIFO.** Trades execute at the **maker's price**. A partial fill keeps its queue position.
+- **Order types:** Limit with GTC/IOC/FOK (FOK uses a dry run before any mutation), Market (bounded by a collar and never rests), and the **post-only** flag, which is rejected if it would cross. Keep post-only: the market maker quotes post-only by default.
+- **STP**, account-based, with the taker's mode deciding the outcome. Default `CancelTaker`.
+- **Events:** `Accepted{resting_qty}`, `Rejected{reason}`, `Fill`, `Cancelled`, `Expired`. A placement emits zero or more `Fill`/`Cancelled` events, then exactly one disposition.
+- `Engine::apply(SequencedCommand) -> Vec<Event>` is pure and deterministic: no clock, no randomness, no `HashMap` iteration in event paths.
+- **Market status** (`SetStatus`): `PreOpen → PostOnly → Open → Closed`. In `PreOpen` and `Closed`, placements are rejected with `MarketNotOpen` (cancels still work). In `PostOnly` every limit order is treated as post-only (a crossing one is rejected `PostOnlyWouldCross`) and market orders are rejected `MarketNotOpen`, so the book is seeded without trades. *(M1 review.)*
+- Reject reasons: drop the tick, lot, notional and market-id ones that are now impossible. Keep `MarketNotOpen`, `QuantityNotPositive`, `PriceRequired`, `PriceNotAllowed`, `PostOnlyRequiresLimit`, `PostOnlyWouldCross`, `SelfTradePrevented`, `UnknownOrder`, `OutsideCollar` and `NoReferencePrice`.
+
+### 3.2 Fix the Atlas bugs (each fix gets a regression test)
+
+| Atlas bug | Fix here |
+|---|---|
+| **B1/B2**: order-id reuse corrupts the book via stale tombstones | **The engine assigns `OrderId(u64)`, strictly increasing and never reused.** Clients get it back in `Accepted`. There are no string ids, so this also fixes the String-clone cost. Add a test that tombstone ids can never match a live order. |
+| B7: amend is cancel+new, drops TIF and post-only, and isn't atomic | Two explicit ops. **`ReduceQty{order_id, new_qty}`** decreases quantity in place and **keeps priority**. It matters for MM queue position. **`Replace{order_id, price, qty}`** = cancel+new, keeps TIF and post-only, and **validates the new order before cancelling**. If the replacement is invalid, the original survives. |
+| B8: limit orders bypass the collar when there's no reference | The reference price is seeded from config `initial_reference` (ticks), so there is always one. |
+| B10: `fill_id` scans `events` (O(F²)) | Per-command fill counter. |
+| B11: tombstones never compacted | Compact a level when tombstones exceed 50% of its queue and 32 entries. Test that matching results are identical with compaction forced on or off. |
+| B12: `saturating_sub` hides accounting bugs | `checked_sub(..).expect("invariant: ...")`. Fail loudly. |
+| `invariants_hold` only runs as a `debug_assert` | Expose `book.check_invariants() -> Result<(), InvariantViolation>`. The simulator calls it **every step** when `sim.check_invariants = true` (default true in tests and bench, measured cost reported). |
+| B9: maker's `stp_mode` stored but unread | Don't store it on the resting order. Document that the taker's mode decides. |
+
+### 3.3 Engine invariants (property-tested, port and extend the Atlas proptests)
+
+The generator MUST include `ReduceQty`, `Replace`, `SetStatus` and invalid ops. All of the following must hold:
+- the book is never crossed after a command;
+- a level's `total_qty` equals the sum of its live orders' remaining quantity;
+- no empty levels;
+- the index and the ladders agree;
+- FIFO by `rested_at_seq`;
+- per-order quantity is conserved (placed = filled + cancelled/expired + resting);
+- no fill outside either side's limit;
+- post-only never takes;
+- FOK is all-or-nothing;
+- `ReduceQty` keeps queue position;
+- a rejected `Replace` leaves the original untouched;
+- every command emits at least one event;
+- determinism: same commands give byte-identical events.
+
+---
+
+## 4. Simulator
+
+### 4.1 Time and step order (deterministic)
+
+Discrete steps. One step = `dt` seconds (config, default 0.1). In each step `t`:
+1. **Fundamental update.** `V_t` follows arithmetic Brownian motion with a regime drift `μ` and volatility `σ`, plus compound-Poisson jumps (rate `λ_j`, size ~ N(0, `σ_j`)), in tick units (f64). The fundamental is hidden from the MM.
+2. **Deliver actions** whose `arrival_step == t`, ordered by `(arrival_step, submit_seq)`. Each goes to the risk gate (if it belongs to the MM), then `engine.apply`, and the events are routed to their owners and the ledger.
+3. **Observe and decide.** Each participant receives a `MarketView`: the top N levels, the trades this step, its own open orders and inventory, and the step counter. It returns `Vec<Action>`, scheduled at `t + latency_i`. Participant order within the step is shuffled by the simulator's RNG stream.
+4. **Session control.** Status goes `PreOpen (0..post_only_step) → PostOnly (..open_step) → Open (..close_step) → Closed` via `SetStatus` at the configured steps (defaults 10 / 310 / 3310). LPs seed the book during `PostOnly`. At `close − flatten_window` the MM enters flatten mode. At close, all resting orders are cancelled, and leftover inventory is marked at `V_close` and reported separately.
+5. **MM warmup** *(M1 review)*. Counted from `open_step`. The MM only observes (its estimators update, it sends no orders) until **both** `sim.warmup_steps` (default 300) have passed **and** `sim.warmup_min_trades` (default 30) public trades have been observed, whichever comes later. All MM metrics (§8) start at its first quote. If the trade count is never reached, the MM never quotes and the run reports zero fills.
+
+**Latency is the adverse-selection mechanism (MUST):** `mm_latency ≥ sniper_latency`. This lets a jump in `V` be picked off from stale quotes before the MM can requote.
+
+### 4.2 RNG streams
+
+`master_seed`, then one ChaCha8 stream per participant plus one for the fundamental and one for the shuffle, each derived as `seed_from_u64(hash(master_seed, stream_id))`. Exogenous randomness is identical across strategies for the same seed, which enables **paired comparisons** (§8).
+
+### 4.3 Trader population (all parameters in regime TOML)
+
+| Agent | Behaviour | Role |
+|---|---|---|
+| `LiquidityProvider` ×K | Rests limit orders at `V ± Exp(offset_mean)` ticks and cancels with probability `p_cancel` per step | Background depth; competes with the MM |
+| `NoiseTrader` | Poisson(`λ_noise`) market/IOC orders, random side, size ~ Geometric | Uninformed flow the MM profits from |
+| `InformedTrader` | Sees `V + N(0, σ_signal)`; takes when `best_ask < V − θ` or `best_bid > V + θ` | **Toxic flow** |
+| `MomentumTrader` | Trades in the direction of the EWMA of recent mid returns when it exceeds a threshold | Trend-chasing flow |
+| `Sniper` | Low latency; after a fundamental jump, IOCs any quote on the wrong side of the new `V` | **Adversarial** stale-quote picker |
+
+Regimes: `calm`, `trending` (μ ≠ 0), `volatile` (high σ plus jumps) and `toxic` (high informed share). **`heldout_flash`** (a large jump cluster plus one-sided flow) is **never used for tuning**. Report it separately.
+
+`heldout_flash` has **no fixed step numbers** *(M1 review)*. From the seed's fundamental stream: the direction (down with `down_prob` = 0.5, else up); the first jump's step, uniform over `[window_start_frac, window_end_frac]` of the tradable session (Open after warmup, before flatten; validated at load for every possible draw); `count − 1` further jumps at gaps ~ U[`gap_min_s`, `gap_max_s`]; each jump `d·|N(size_sigmas, size_sd_sigmas)|·σ·√dt` ticks, i.e. sized in multiples of the regime's per-step σ (default 5 jumps of ≈ 8σ). The one-sided noise burst starts at the first jump, goes in the crash direction with probability `burst_one_sided_prob`, and lasts `burst_duration_s`, so its timing and direction are seeded too.
+
+### 4.4 Agent interface (MUST be public and stable, so external agents can plug in)
+
+```rust
+pub trait Agent {
+    fn name(&self) -> &str;
+    fn on_step(&mut self, view: &MarketView, own_events: &[Event]) -> Vec<Action>;
+}
+pub enum Action { Place(OrderRequest), Cancel(OrderId), ReduceQty(OrderId, Qty), Replace(OrderId, Price, Qty) }
+```
+
+---
+
+## 5. Market-making strategies
+
+All strategies implement `Agent`. Prices are handled internally as f64 ticks and rounded at the boundary (§5.4).
+
+### 5.1 `NaiveMM` (baseline)
+
+Symmetric quotes at `mid ± h` ticks, fixed size, requoted every step. No skew. It respects only the hard inventory cap, which comes from the risk gate.
+
+### 5.2 `AvellanedaStoikov` (main)
+
+Finite horizon = session end, with `τ = (T − t)·dt`:
+- reservation price `r = s − q·γ·σ²·τ`
+- total spread `δ = γ·σ²·τ + (2/γ)·ln(1 + γ/k)`
+- `bid = r − δ/2`, `ask = r + δ/2`
+
+`s` is the mid in ticks, `q` is inventory in lots, `σ` is the price volatility in ticks per √second, and `k` is the fill-intensity decay per tick. Optional variant `glft` (infinite horizon, Guéant–Lehalle–Fernandez-Tapia closed form). **Verify the formula against the paper before implementing.**
+
+### 5.3 Online estimators (`estimators.rs`, no lookahead, MUST be causal)
+
+- **σ:** EWMA of `(Δmid)²/dt` with a configurable half-life. Floor at `σ_min`.
+- **k, A** *(changed at M1 review)*: `λ(δ) = A·e^(−kδ)` comes from two causal sources, blended.
+  1. **Public-trade seed (from Open, during warmup and after).** For every public taker trade, measure the depth it reached relative to the **pre-trade mid**, in ticks (`δ = |worst fill price − mid_before|`). Bin δ by tick; with EWMA decay, the rate of trades reaching depth **≥ δ** per second gives `λ_pub(δ)`, and a weighted least-squares fit of `ln λ_pub(δ)` on δ gives `(A_pub, k_pub)`.
+  2. **Own fills (once the MM quotes).** Bin the MM's own quote distance from mid by tick, track quoted time and fill counts per bin with EWMA decay, and fit `ln(rate)` on δ the same way to get `(A_own, k_own)`.
+  - **Blend:** `w = min(1, own_fills / min_fills)`; `k = (1 − w)·k_pub + w·k_own`, and likewise for `ln A`.
+  - **Fallback:** if a fit fails (fewer than two populated bins, a non-negative slope, or a non-finite result), that source is replaced by the config priors `(a_prior, k_prior)`. `k` is always clamped to `[k_min, k_max]`.
+  - **Provenance:** each step records which source drove the estimate (`prior`, `public`, `blend`, `own`) and `w`; the run reports the share of quoting steps under each, for the report.
+
+### 5.4 Rounding and quote sanity (MUST, these are invariants)
+
+- `bid_ticks = floor(bid)` and `ask_ticks = ceil(ask)`, so rounding never quotes tighter than the model.
+- Enforce `ask_ticks − bid_ticks ≥ min_spread_ticks (≥1)`.
+- MM quotes are post-only. If a quote would cross, shift it one tick away from the touch instead of sending it.
+- Quote size comes from config and is scaled by toxicity (§5.5).
+- Requote only if the price changed or the size changed by more than a threshold (message-efficiency metric). Use `ReduceQty` when only the size dropped, to keep queue priority.
+
+### 5.5 Toxicity layer (`toxicity.rs`, toggleable, on top of A–S)
+
+Features, all causal EWMAs:
+- **trade-flow imbalance:** signed taker volume over total volume;
+- **top-of-book order-flow imbalance (OFI);**
+- **realized markout of own fills** at horizon h: for each fill at price p and side ±, the markout is `±(mid_{t+h} − p)`; negative means it was picked off;
+- **short-to-long volatility ratio.**
+
+`score = clamp(wᵀ·z(features), 0, 1)` with weights from config. Actions:
+- spread multiplier `1 + α·score`;
+- size multiplier `1 − β·score`;
+- shift the reservation price by `κ·imbalance·σ` (lean with the flow);
+- **pull the threatened side** when `score > pull_threshold`, then re-enter after a cooldown.
+
+**Optional `tox_model = "logreg"`:** online SGD logistic regression that predicts `P(markout_h < 0)` from the same features, replacing the linear score. Off by default, and benchmarked as an ablation.
+
+---
+
+## 6. Ledger (`ledger.rs`, integer-only)
+
+*(Changed at M1 review: exact fees, no rounding.)*
+- Each account holds `cash: i128`, `inventory: i64` (lots) and `fees_paid: i128`. **Cash and fees are in units of `1/CASH_SCALE` tick·lot, with `CASH_SCALE = 100_000`.**
+- Fees are configured in bps as a **multiple of 0.1 bp** (validated at load) and stored as integer **tenth-bps** `f` (`i32`, negative = rebate). For a fill of notional `n = price·qty` tick·lot the fee is `n·f/100_000` tick·lot, which is **exactly `n·f` cash units: there is no rounding**. A buyer's cash changes by `−n·CASH_SCALE − n·f`, a seller's by `+n·CASH_SCALE − n·f`. All fees go to an `EXCHANGE` account.
+- Defaults: maker 0 bp, taker 2 bp. The bench also runs a fee-sensitivity case with a 0.5 bp maker rebate (`bench.fee_cases`).
+- Mark-to-market uses `2·mid` (integer half-ticks) so no fractions are needed: `mtm_x2 = 2·cash + inventory·(best_bid + best_ask)·CASH_SCALE`, in units of `1/(2·CASH_SCALE)` tick·lot.
+
+**Ledger invariants (property-tested):**
+- **Global conservation:** the sum of inventories over all accounts is 0, and the sum of cash over all accounts (including EXCHANGE) is 0 (everyone starts at 0).
+- **Reconciliation:** each account's cash and inventory equal a recomputation from that account's fill log.
+- Fees are never negative for takers.
+- **Fees are recomputed exactly from the fill log** (`Σ n·f` per account equals `fees_paid`, and the EXCHANGE account's cash equals the sum of all fees).
+
+---
+
+## 7. Risk gate (`risk.rs`), applied to every MM action before the engine
+
+Pre-trade checks, rejecting with a reason that is logged and counted:
+- **Worst-case inventory:** `|inventory + open_buy_qty − open_sell_qty|` is not checked naively. Instead require **`inventory + open_buy_qty + new_buy ≤ max_inv`** and **`inventory − open_sell_qty − new_sell ≥ −max_inv`**. The cap therefore holds even if every open order fills.
+- `1 ≤ qty ≤ max_order_qty`, and `price` within `max_quote_distance` ticks of the mid.
+- Message rate ≤ `max_msgs_per_step`.
+- **Kill switch:** it trips when MTM drawdown from peak exceeds `max_drawdown` or the toxicity score stays above the halt threshold for N steps. On trip it cancels all orders and allows only inventory-reducing IOC orders. It is latched until session end.
+
+**Risk invariants (property-tested with a random adversarial action stream):**
+- `|inventory| ≤ max_inv` at every step;
+- no order exceeds `max_order_qty`;
+- after the kill switch trips, no order increases `|inventory|`;
+- MM resting orders are never crossed against each other (`own_bid < own_ask`);
+- in flatten mode, only reducing orders are sent.
+
+---
+
+## 8. Metrics and benchmark harness
+
+**Per run (`metrics.rs`):**
+- final and MTM PnL; PnL split into spread capture minus adverse selection minus fees, plus inventory PnL;
+- Sharpe on per-step MTM changes, scaled to session length (document the scaling);
+- max drawdown;
+- fill count and fill ratio;
+- **mean markout at h ∈ {1, 10, 50} steps**;
+- inventory mean, standard deviation and max |q|, and % of time at the cap;
+- quotes and messages sent; kill-switch trips;
+- **strategy decision latency p50/p99/max** from `std::time::Instant`. This is written to a separate file and is not part of deterministic output.
+
+**`bench`:** strategies `[naive, as, as_tox, (as_tox_logreg)]` × regimes × seeds, for the base fee schedule and each `bench.fee_cases` entry *(M1 review)*. The summary header prints each schedule's fee per lot in ticks at the reference price, so the fee scale is visible next to the spreads. MM metrics start at the MM's first quote (§4.1).
+- Seeds `0..N_tune` are used for any manual tuning. Report on **disjoint seeds** `1000..1000+N_eval`, plus `heldout_flash`.
+- Parallelize runs with `std::thread::scope`, and collect results sorted by `(strategy, regime, seed)` so the output is deterministic.
+- **Statistics:** mean ± 95% CI (t-distribution) per metric. **Paired** difference vs `naive` on the same seed, with a paired t-statistic and win rate.
+- **Outputs:** `out/results.csv` (one row per run), `out/summary.md` (the tables pasted into SUBMISSION.md) and `out/latency.csv`, plus a printed summary table on stdout.
+
+**Time budget (MUST):** default `make run` sizing is about 20 eval seeds × 5 regimes × 3 strategies, with steps per session sized so the full pipeline including the cold Docker build fits in **< 150 s on 2 vCPUs**. `make bench-full` runs a larger configuration (not used by the evaluator).
+
+---
+
+## 9. Determinism and replay
+
+- Same config and seed must give a **byte-identical** `results.csv`, excluding the latency columns. Test this in `tests/determinism.rs` with two runs and compare hashes.
+- `--record` writes the command stream of one run to `out/run_<seed>.cmds` (one line of text per `SequencedCommand`). `replay` rebuilds the engine from that file and asserts identical events. This is a cheap equivalent of the Atlas WAL, kept for the defence.
+
+---
+
+## 10. Build and run
+
+- `rust-toolchain.toml` pins an exact stable version. The Dockerfile uses the matching `rust:<same>-slim` image and runs `cargo build --release --locked`.
+- Use a multi-stage Dockerfile, with the final stage `debian:<pinned>-slim` and the binary only. Use `cargo-chef` only if the cold build exceeds 60 s.
+- `Makefile` targets:
+  - `run`: `docker build` plus `docker run`, which runs bench with the default configs and mounts `./out`;
+  - `test`: `cargo test --locked`;
+  - `bench-full`;
+  - `run-local`: no Docker.
+- **Day-1 check:** time a cold `make run` and record the number in README.
+
+---
+
+## 11. Tests (summary) and AI log
+
+| File | Covers |
+|---|---|
+| `engine_props.rs` | §3.3 plus the bug regressions from §3.2 |
+| `ledger_props.rs` | §6 conservation and reconciliation |
+| `risk_props.rs` | §7 invariants under random and adversarial action streams |
+| `strategy_props.rs` | §5.4 rounding and sanity; A–S monotonicity (higher q gives a lower r; higher σ gives a wider δ); estimators are causal (perturbing future data doesn't change the current estimate) |
+| `adversarial.rs` | Empty or one-sided book; zero liquidity; a huge market order; jump of ±50σ; 100% informed flow (MM loss bounded by the kill switch); sniper-only flow; session close with inventory; pathological configs rejected at load |
+| `determinism.rs` | §9 |
+| `golden.rs` | Fixed command stream gives the checked-in events JSON |
+
+**`AI_LOG.md` (MUST be kept as you go):** whenever AI-generated code is wrong, add an entry with what it generated, the symptom, the diagnosis and the fix. SUBMISSION.md §8 requires at least one real instance.
+
+---
+
+## 12. Milestones (build in this order and keep `cargo test` green after each)
+
+1. Skeleton, config loading and validation, Dockerfile, Makefile. **Time the cold build.**
+2. Engine (§3) plus `engine_props.rs` and the bug regressions.
+3. Ledger (§6) plus `ledger_props.rs`.
+4. Simulator (§4) with LP, noise and informed traders, plus `NaiveMM`, a single run end to end and the determinism test.
+5. Metrics and bench harness (§8), so the numbers for naive come out.
+6. Risk gate (§7) plus `risk_props.rs`.
+7. A–S with estimators (§5.2–5.4) plus `strategy_props.rs`.
+8. Momentum trader, sniper, regimes and the held-out regime, plus `adversarial.rs`.
+9. Toxicity layer (§5.5), then logreg as an ablation.
+10. Replay (§9), latency report and final sizing for the 3-minute budget.
+
+SUBMISSION.md and README come after milestone 10. They are not part of this spec.

@@ -1,0 +1,100 @@
+# Base configuration shared by every regime. Units:
+#   price = ticks (u64), qty = lots (u64), cash/PnL = tick·lot (stored internally as
+#   1/100_000 tick·lot so fees are exact), time = steps of sim.dt seconds.
+# Every field is required; unknown fields are rejected at load (src/config.rs).
+
+[engine]
+initial_reference = 10000        # ticks; seeds the collar reference (fixes Atlas B8)
+collar_ticks = 500               # limit prices and market sweeps must stay within ref ± collar
+compaction_min_tombstones = 32   # compact a level when tombstones > 32 ...
+compaction_ratio_pct = 50        # ... and > 50% of its queue (fixes Atlas B11)
+
+[ledger]
+# bps, multiples of 0.1 (checked at load); negative = rebate. No rounding: the
+# ledger stores cash in 1e-5 tick·lot, so notional × tenth-bps is exact.
+# At the 10000-tick reference, 1 bp = 1 tick per lot.
+maker_fee_bps = 0.0
+taker_fee_bps = 2.0
+
+[risk]
+max_inv = 50                     # lots; worst case, assuming every open order fills
+max_order_qty = 10               # lots
+max_quote_distance = 200         # ticks from mid
+max_msgs_per_step = 8
+max_drawdown = 20000             # tick·lot MTM drawdown from peak that trips the kill switch
+tox_halt_threshold = 0.95
+tox_halt_steps = 50
+
+[sim]
+dt = 0.1                         # seconds per step
+post_only_step = 10              # PreOpen (0..9) -> PostOnly: LPs seed the book, nothing crosses
+open_step = 310                  # PostOnly (10..309) -> Open
+close_step = 3310                # Open (310..3309) -> Closed; A–S horizon T (5 min open session)
+warmup_steps = 300               # from Open, the MM only observes (estimators, no quotes) until
+warmup_min_trades = 30           # BOTH 300 steps have passed AND 30 public trades were seen
+flatten_window = 100             # MM flattens during the last 100 steps
+book_depth = 5                   # levels per side in MarketView
+check_invariants = true          # book.check_invariants() every step
+mm_latency = 2                   # steps; MUST be >= traders.sniper.latency
+markout_horizons = [1, 10, 50]   # steps
+
+[mm]
+quote_size = 5                   # lots per side before toxicity scaling
+min_spread_ticks = 1
+requote_size_threshold = 1       # lots
+post_only = true
+
+[naive]
+half_spread = 2.0                # ticks
+
+[avellaneda]
+variant = "as"                   # "as" (finite horizon) | "glft" (infinite horizon)
+gamma = 0.01                     # risk aversion
+
+[estimators]
+sigma_prior = 1.5                # ticks/√s
+sigma_halflife_s = 30.0
+sigma_min = 0.1
+sigma_warmup_steps = 50
+a_prior = 1.0                    # fills/s at δ = 0
+k_prior = 0.5                    # 1/tick
+k_min = 0.05
+k_max = 5.0
+min_fills = 30
+intensity_halflife_s = 60.0
+max_delta_bins = 20
+
+[toxicity]
+feature_halflife_s = 5.0
+markout_horizon_steps = 10
+vol_short_halflife_s = 2.0
+vol_long_halflife_s = 60.0
+alpha = 1.0                      # spread multiplier 1 + alpha·score
+beta = 0.5                       # size multiplier 1 - beta·score
+kappa = 0.5                      # reservation shift kappa·imbalance·σ
+pull_threshold = 0.8
+cooldown_steps = 20
+logreg_lr = 0.01
+logreg_l2 = 0.0001
+
+[toxicity.weights]
+bias = -1.0
+flow_imbalance = 1.0
+ofi = 0.5
+markout = 1.0
+vol_ratio = 0.5
+
+[bench]
+n_tune = 10                      # tuning seeds 0..10
+eval_seed_start = 1000           # held-out eval seeds 1000..1000+n_eval
+n_eval = 20
+strategies = ["naive", "as", "as_tox"]
+regimes = ["calm", "trending", "volatile", "toxic", "heldout_flash"]
+threads = 0                      # 0 = available_parallelism
+
+# Fee sensitivity: each case re-runs the bench with this schedule; the [ledger]
+# schedule is the "base" case.
+[[bench.fee_cases]]
+name = "maker_rebate_0.5bp"
+maker_fee_bps = -0.5
+taker_fee_bps = 2.0

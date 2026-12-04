@@ -1,0 +1,63 @@
+# Regime: heldout_flash. Units: ticks, seconds (rates are per second), steps (latency).
+name = "heldout_flash"
+heldout = true                   # NEVER used for tuning; reported separately
+
+[fundamental]
+mu = 0.0                          # drift, ticks/s
+sigma = 1.5                       # ticks/√s
+jump_rate = 0.02                   # jumps/s
+jump_sigma = 5.0                  # ticks
+
+# Flash event. Timing, direction and sizes are drawn from the seed; no step
+# numbers are fixed (see JumpClusterConfig in src/config.rs). σ per step here is
+# sigma·√dt = 1.5·√0.1 ≈ 0.47 ticks, so an 8σ jump is ≈ 3.8 ticks.
+[fundamental.jump_cluster]
+count = 5                        # jumps in the cluster
+size_sigmas = 8.0                # |jump| ~ |N(8, 2)| × σ·√dt
+size_sd_sigmas = 2.0
+gap_min_s = 0.5                  # gaps between jumps ~ U[0.5 s, 2 s]
+gap_max_s = 2.0
+window_start_frac = 0.2          # first jump ~ U over [20%, 80%] of the tradable session
+window_end_frac = 0.8
+down_prob = 0.5                  # crash down or up, 50/50
+burst_one_sided_prob = 0.9       # from the first jump, 90% of noise orders go the crash way ...
+burst_duration_s = 30.0          # ... for 30 s
+
+[traders.liquidity_provider]
+count = 10
+latency = 1
+offset_mean = 3.0                # ticks from V, exponential
+p_cancel = 0.05
+orders_per_step = 0.3
+size_p = 0.3                     # size = 1 + Geometric(p)
+max_resting = 10
+
+[traders.noise]
+count = 5
+latency = 1
+rate = 0.5                        # orders/s per trader
+size_p = 0.4
+buy_prob = 0.5
+
+[traders.informed]
+count = 2
+latency = 1
+sigma_signal = 1.0             # ticks
+theta = 3.0                      # ticks of edge required
+size = 3
+participation = 0.3
+
+[traders.momentum]
+count = 2
+latency = 1
+halflife_s = 5.0
+threshold = 0.3                  # ticks/step
+size = 2
+cooldown_steps = 20
+
+[traders.sniper]
+count = 2
+latency = 1                      # <= sim.mm_latency
+jump_threshold = 3.0             # ticks
+min_edge = 1.0                   # ticks
+max_size = 10

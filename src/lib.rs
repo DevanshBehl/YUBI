@@ -1,0 +1,6 @@
+//! Yubi Problem 3: deterministic in-process LOB simulator with an adversarially
+//! robust market-making agent. See `YUBI_MM_SPEC.md`.
+//!
+//! Modules are added milestone by milestone (spec §12).
+
+pub mod config;

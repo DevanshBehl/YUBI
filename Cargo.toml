@@ -1,0 +1,28 @@
+[package]
+name = "yubi-mm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+description = "Deterministic LOB simulator with an adversarially-robust market-making agent"
+publish = false
+
+[lib]
+name = "yubi_mm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "yubi-mm"
+path = "src/main.rs"
+
+# Dependency policy (spec §2): exactly these runtime crates, pinned with `=`.
+[dependencies]
+rand = "=0.8.8"
+rand_chacha = "=0.3.1"
+rand_distr = "=0.4.3"
+serde = { version = "=1.0.229", features = ["derive"] }
+toml = { version = "=0.9.12", default-features = false, features = ["parse", "serde", "std"] }
+
+[profile.release]
+opt-level = 3
+debug = false
+incremental = false
