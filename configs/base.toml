@@ -29,9 +29,10 @@ tox_halt_steps = 50
 dt = 0.1                         # seconds per step
 post_only_step = 10              # PreOpen (0..9) -> PostOnly: LPs seed the book, nothing crosses
 open_step = 310                  # PostOnly (10..309) -> Open
-close_step = 3310                # Open (310..3309) -> Closed; A–S horizon T (5 min open session)
+close_step = 5310                # Open (310..5309) -> Closed; A–S horizon T (500 s open session)
 warmup_steps = 300               # from Open, the MM only observes (estimators, no quotes) until
 warmup_min_trades = 30           # BOTH 300 steps have passed AND 30 public trades were seen
+warmup_max_steps = 600           # ... or at most 600 steps: then it starts on priors ("warmup_timeout")
 flatten_window = 100             # MM flattens during the last 100 steps
 book_depth = 5                   # levels per side in MarketView
 check_invariants = true          # book.check_invariants() every step
@@ -45,7 +46,9 @@ requote_size_threshold = 1       # lots
 post_only = true
 
 [naive]
-half_spread = 2.0                # ticks
+half_spread = 2.0                # ticks: the untuned `naive`
+tune_grid = [1.0, 2.0, 3.0, 4.0, 5.0]   # `tune-naive` grid (ticks), searched on tuning seeds only
+tuned_half_spread = 5.0          # `naive_tuned`: frozen from `tune-naive` (global; grid edge, see README)
 
 [avellaneda]
 variant = "as"                   # "as" (finite horizon) | "glft" (infinite horizon)
@@ -85,10 +88,11 @@ markout = 1.0
 vol_ratio = 0.5
 
 [bench]
-n_tune = 10                      # tuning seeds 0..10
+n_tune = 50                      # tuning seeds 0..50
 eval_seed_start = 1000           # held-out eval seeds 1000..1000+n_eval
-n_eval = 20
-strategies = ["naive", "as", "as_tox"]
+n_eval = 100                     # 100 eval seeds per regime
+strategies = ["naive_tuned", "naive", "as", "as_tox"]
+baseline = "naive_tuned"         # paired comparisons are against this
 regimes = ["calm", "trending", "volatile", "toxic", "heldout_flash"]
 threads = 0                      # 0 = available_parallelism
 

@@ -31,3 +31,9 @@ incremental = false
 # runner core are used, which keeps the test build small.
 [dev-dependencies]
 proptest = { version = "=1.11.0", default-features = false, features = ["std"] }
+
+# Tests run 5000-step sessions; unoptimised builds made the suite ~70 s.
+# opt-level 1 does not change results (no float contraction or reassociation
+# in Rust), which tests/determinism.rs and the release bench cross-check.
+[profile.dev]
+opt-level = 1

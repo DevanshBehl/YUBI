@@ -53,6 +53,7 @@ pub fn round_quotes(
 }
 
 pub struct NaiveMM {
+    name: &'static str,
     half_spread: f64,
     quote_size: Qty,
     min_spread: u64,
@@ -73,8 +74,14 @@ fn idx(side: Side) -> usize {
 
 impl NaiveMM {
     pub fn new(cfg: &BaseConfig) -> Self {
+        Self::with_half_spread(cfg, "naive", cfg.naive.half_spread)
+    }
+
+    /// `naive_tuned` is the same quoter with the frozen tuned half-spread.
+    pub fn with_half_spread(cfg: &BaseConfig, name: &'static str, half_spread: f64) -> Self {
         NaiveMM {
-            half_spread: cfg.naive.half_spread,
+            name,
+            half_spread,
             quote_size: cfg.mm.quote_size,
             min_spread: cfg.mm.min_spread_ticks,
             requote_threshold: cfg.mm.requote_size_threshold,
@@ -121,7 +128,7 @@ impl NaiveMM {
 
 impl Agent for NaiveMM {
     fn name(&self) -> &str {
-        "naive"
+        self.name
     }
 
     fn on_step(&mut self, view: &MarketView, own_events: &[Event]) -> Vec<Action> {

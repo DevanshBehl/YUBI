@@ -71,14 +71,17 @@ impl InFlight {
 
 // ---------------------------------------------------------------------------
 
-/// Rests post-only limits at `V ± Exp(offset_mean)`; each resting order is
-/// cancelled with probability `p_cancel` per step. Active in PostOnly and Open.
+/// Rests post-only limits at `V̂ ± Exp(offset_mean)` with `V̂ = V + N(0,
+/// v_noise)` per order; each resting order is cancelled with probability
+/// `p_cancel` per step and is never moved, so LP quotes go stale when `V`
+/// moves. Active in PostOnly and Open.
 pub struct LiquidityProvider {
     rng: ChaCha8Rng,
     p_cancel: f64,
     max_resting: usize,
     orders: Option<Poisson<f64>>,
     offset: Exp<f64>,
+    v_noise: Option<Normal<f64>>,
     size: Geometric,
     inflight: InFlight,
 }
@@ -92,6 +95,7 @@ impl LiquidityProvider {
             orders: (c.orders_per_step > 0.0)
                 .then(|| Poisson::new(c.orders_per_step).expect("validated")),
             offset: Exp::new(1.0 / c.offset_mean).expect("validated"),
+            v_noise: (c.v_noise > 0.0).then(|| Normal::new(0.0, c.v_noise).expect("validated")),
             size: Geometric::new(c.size_p).expect("validated"),
             inflight: InFlight::default(),
         }
@@ -126,6 +130,7 @@ impl Trader for LiquidityProvider {
                 Side::Sell
             };
             let off: f64 = self.offset.sample(&mut self.rng);
+            let v_hat = w.v + self.v_noise.map_or(0.0, |n| n.sample(&mut self.rng));
             let qty = size(&mut self.rng, &self.size);
             let resting =
                 view.own_orders.len() - self.inflight.cancels.len().min(view.own_orders.len());
@@ -133,8 +138,8 @@ impl Trader for LiquidityProvider {
                 continue;
             }
             let price = match side {
-                Side::Buy => (w.v - off).floor().max(1.0) as Price,
-                Side::Sell => (w.v + off).ceil().max(1.0) as Price,
+                Side::Buy => (v_hat - off).floor().max(1.0) as Price,
+                Side::Sell => (v_hat + off).ceil().max(1.0) as Price,
             };
             let r = self.inflight.request();
             out.push(Action::Place(

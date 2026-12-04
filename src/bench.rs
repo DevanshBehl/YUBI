@@ -1,49 +1,167 @@
-//! Benchmark runner (spec §8). M4 scope: run strategies × regimes × seeds
-//! sequentially, write `results.csv` (rows sorted by `(strategy, regime,
-//! seed, fee_case)`), and print a per-(strategy, regime) mean table. Threads,
-//! confidence intervals, paired tests and fee cases arrive in M5.
+//! Benchmark harness (spec §8).
+//!
+//! `bench` runs strategies × regimes × eval seeds × fee schedules on
+//! `std::thread::scope` workers. Results are sorted by `(strategy, regime,
+//! seed, fee_case)` before anything is written, so output never depends on
+//! thread scheduling. Outputs:
+//! * `results.csv`: one row per run (deterministic);
+//! * `summary.md`: mean ± 95% CI (t-distribution) per metric, and paired
+//!   differences vs `bench.baseline` on the same seed (paired t, win rate),
+//!   per fee case, with the held-out regime in its own section;
+//! * `latency.csv`: MM decision latency per run (wall clock, not
+//!   deterministic, so kept out of `results.csv`).
+//!
+//! `tune-naive` grid-searches the naive half-spread on tuning seeds only.
 
-use crate::config::{regime_path, BaseConfig, RunConfig};
+use crate::agent::build_strategy;
+use crate::config::{BaseConfig, RunConfig};
 use crate::ledger::Fees;
-use crate::metrics::{csv_header, RunId, RunResult};
-use crate::sim::Simulation;
+use crate::metrics::{csv_header, LatencyStats, RunId, RunResult};
+use crate::sim::{SessionOutput, Simulation};
 use std::fmt::Write as _;
-use std::path::Path;
 
-pub struct Plan {
-    pub strategies: Vec<String>,
-    pub regimes: Vec<String>,
-    pub seeds: Vec<u64>,
+// ---------------------------------------------------------------------------
+// Running
+// ---------------------------------------------------------------------------
+
+/// One session with an explicit fee schedule.
+pub fn run_session(
+    cfg: &RunConfig,
+    strategy: &str,
+    seed: u64,
+    fee_case: &str,
+    fees: Fees,
+) -> Result<SessionOutput, String> {
+    let sim = Simulation::new(cfg, strategy, seed, fees)?;
+    Ok(sim.run(RunId {
+        strategy: strategy.to_string(),
+        regime: cfg.regime.name.clone(),
+        seed,
+        fee_case: fee_case.to_string(),
+    }))
 }
 
-/// Run one session with the base fee schedule.
+/// One session with the base fee schedule.
 pub fn run_one(cfg: &RunConfig, strategy: &str, seed: u64) -> Result<RunResult, String> {
-    let sim = Simulation::new(cfg, strategy, seed, Fees::from_config(&cfg.base.ledger))?;
-    Ok(sim
-        .run(RunId {
-            strategy: strategy.to_string(),
-            regime: cfg.regime.name.clone(),
-            seed,
-            fee_case: "base".into(),
-        })
-        .result)
+    let fees = Fees::from_config(&cfg.base.ledger);
+    Ok(run_session(cfg, strategy, seed, "base", fees)?.result)
 }
 
-pub fn run_plan(config_dir: &Path, plan: &Plan) -> Result<Vec<RunResult>, String> {
-    let base_path = config_dir.join("base.toml");
-    let mut rows = Vec::new();
-    for regime in &plan.regimes {
-        let cfg = RunConfig::load(&base_path, &regime_path(config_dir, regime))
-            .map_err(|e| e.to_string())?;
+/// `threads = 0` means `available_parallelism`.
+pub fn thread_count(threads: usize) -> usize {
+    if threads > 0 {
+        threads
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    }
+}
+
+/// Map `f` over `items` on scoped threads; results keep the input order, so
+/// the output never depends on scheduling.
+pub fn par_map<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let next = AtomicUsize::new(0);
+    let out: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
+    std::thread::scope(|sc| {
+        for _ in 0..thread_count(threads).min(items.len().max(1)) {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                let r = f(item);
+                out.lock().unwrap()[i] = Some(r);
+            });
+        }
+    });
+    out.into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.expect("every item processed"))
+        .collect()
+}
+
+/// `("base", [ledger])` then every `bench.fee_cases` entry.
+pub fn fee_schedules(base: &BaseConfig) -> Result<Vec<(String, Fees)>, String> {
+    let mut v = vec![("base".to_string(), Fees::from_config(&base.ledger))];
+    for fc in &base.bench.fee_cases {
+        let tenth = |bps: f64| {
+            crate::config::fee_tenth_bps(bps)
+                .ok_or_else(|| format!("fee case {}: {bps} bps is not a multiple of 0.1", fc.name))
+        };
+        let fees = Fees::new(tenth(fc.maker_fee_bps)?, tenth(fc.taker_fee_bps)?)?;
+        v.push((fc.name.clone(), fees));
+    }
+    Ok(v)
+}
+
+pub struct Plan<'a> {
+    pub configs: &'a [RunConfig],
+    pub strategies: Vec<String>,
+    pub seeds: Vec<u64>,
+    pub fee_schedules: Vec<(String, Fees)>,
+    pub threads: usize,
+}
+
+pub struct BenchOutput {
+    /// Sorted by `RunId`.
+    pub rows: Vec<RunResult>,
+    /// Same order as `rows`.
+    pub latency: Vec<LatencyStats>,
+}
+
+pub fn run_bench(plan: &Plan) -> Result<BenchOutput, String> {
+    struct Job<'a> {
+        cfg: &'a RunConfig,
+        strategy: &'a str,
+        seed: u64,
+        fee_case: &'a str,
+        fees: Fees,
+    }
+    let mut jobs = Vec::new();
+    for cfg in plan.configs {
         for strategy in &plan.strategies {
             for &seed in &plan.seeds {
-                rows.push(run_one(&cfg, strategy, seed)?);
+                for (fee_case, fees) in &plan.fee_schedules {
+                    jobs.push(Job {
+                        cfg,
+                        strategy,
+                        seed,
+                        fee_case,
+                        fees: *fees,
+                    });
+                }
             }
         }
     }
-    rows.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(rows)
+    let outs = par_map(&jobs, plan.threads, |j| {
+        run_session(j.cfg, j.strategy, j.seed, j.fee_case, j.fees)
+    });
+    let mut pairs = Vec::with_capacity(outs.len());
+    for o in outs {
+        let o = o?;
+        pairs.push((o.result, o.latency));
+    }
+    pairs.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+    let (rows, latency) = pairs.into_iter().unzip();
+    Ok(BenchOutput { rows, latency })
 }
+
+/// Strategies from `bench.strategies` that exist yet, and those skipped.
+pub fn implemented_strategies(base: &BaseConfig) -> (Vec<String>, Vec<String>) {
+    base.bench
+        .strategies
+        .iter()
+        .cloned()
+        .partition(|s| build_strategy(s, base).is_ok())
+}
+
+// ---------------------------------------------------------------------------
+// Output files
+// ---------------------------------------------------------------------------
 
 pub fn results_csv(base: &BaseConfig, rows: &[RunResult]) -> String {
     let mut s = csv_header(&base.sim.markout_horizons);
@@ -55,64 +173,453 @@ pub fn results_csv(base: &BaseConfig, rows: &[RunResult]) -> String {
     s
 }
 
-fn mean(xs: impl Iterator<Item = f64>) -> f64 {
-    let v: Vec<f64> = xs.filter(|x| !x.is_nan()).collect();
-    if v.is_empty() {
-        f64::NAN
-    } else {
-        v.iter().sum::<f64>() / v.len() as f64
+pub fn latency_csv(out: &BenchOutput) -> String {
+    let mut s = String::from("strategy,regime,seed,fee_case,calls,p50_ns,p99_ns,max_ns\n");
+    for (r, l) in out.rows.iter().zip(&out.latency) {
+        let _ = writeln!(
+            s,
+            "{},{},{},{},{},{},{},{}",
+            r.id.strategy,
+            r.id.regime,
+            r.id.seed,
+            r.id.fee_case,
+            l.calls,
+            l.p50_ns,
+            l.p99_ns,
+            l.max_ns
+        );
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Statistics
+// ---------------------------------------------------------------------------
+
+/// Two-sided 95% Student-t quantile `t_{0.975, df}`: exact table for small
+/// `df`, Cornish–Fisher expansion beyond (error < 1e-4 for df ≥ 10).
+pub fn t975(df: usize) -> f64 {
+    const TABLE: [f64; 10] = [
+        f64::NAN,
+        12.7062,
+        4.3027,
+        3.1824,
+        2.7764,
+        2.5706,
+        2.4469,
+        2.3646,
+        2.3060,
+        2.2622,
+    ];
+    if df < TABLE.len() {
+        return TABLE[df];
+    }
+    let z: f64 = 1.959_963_984_540_054;
+    let n = df as f64;
+    z + (z.powi(3) + z) / (4.0 * n)
+        + (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / (96.0 * n * n)
+        + (3.0 * z.powi(7) + 19.0 * z.powi(5) + 17.0 * z.powi(3) - 15.0 * z) / (384.0 * n.powi(3))
+}
+
+/// Mean, standard error and t-statistic of `xs`.
+pub fn mean_se_t(xs: &[f64]) -> (f64, f64, f64) {
+    let n = xs.len() as f64;
+    let m = xs.iter().sum::<f64>() / n;
+    let sd = (xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+    let se = sd / n.sqrt();
+    (m, se, m / se)
+}
+
+/// Mean ± 95% CI half-width over the non-NaN values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ci {
+    pub n: usize,
+    pub mean: f64,
+    pub half: f64,
+}
+
+impl Ci {
+    pub fn of(xs: impl Iterator<Item = f64>) -> Ci {
+        let v: Vec<f64> = xs.filter(|x| !x.is_nan()).collect();
+        match v.len() {
+            0 => Ci {
+                n: 0,
+                mean: f64::NAN,
+                half: f64::NAN,
+            },
+            1 => Ci {
+                n: 1,
+                mean: v[0],
+                half: f64::NAN,
+            },
+            n => {
+                let (m, se, _) = mean_se_t(&v);
+                Ci {
+                    n,
+                    mean: m,
+                    half: t975(n - 1) * se,
+                }
+            }
+        }
+    }
+
+    fn fmt(&self, prec: usize) -> String {
+        if self.mean.is_nan() {
+            "–".into()
+        } else if self.half.is_nan() {
+            format!("{:.*}", prec, self.mean)
+        } else {
+            format!("{:.*} ± {:.*}", prec, self.mean, prec, self.half)
+        }
     }
 }
 
-/// Per-(strategy, regime) means, as a fixed-width table.
-pub fn summary_table(base: &BaseConfig, rows: &[RunResult]) -> String {
-    let h = &base.sim.markout_horizons;
-    let hi = h.len().saturating_sub(1);
-    let mut out = String::new();
+/// Paired difference `strategy − baseline` on the same seeds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Paired {
+    pub diff: Ci,
+    pub t: f64,
+    /// Share of seeds where the strategy beat the baseline (ties count ½).
+    pub win_rate: f64,
+}
+
+pub fn paired(a: &[(u64, f64)], b: &[(u64, f64)]) -> Paired {
+    let d: Vec<f64> = a
+        .iter()
+        .filter_map(|(s, x)| b.iter().find(|(t, _)| t == s).map(|(_, y)| x - y))
+        .filter(|x| !x.is_nan())
+        .collect();
+    let diff = Ci::of(d.iter().copied());
+    let t = if d.len() > 1 {
+        mean_se_t(&d).2
+    } else {
+        f64::NAN
+    };
+    let wins: f64 = d
+        .iter()
+        .map(|x| {
+            if *x > 0.0 {
+                1.0
+            } else if *x == 0.0 {
+                0.5
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    Paired {
+        diff,
+        t,
+        win_rate: if d.is_empty() {
+            f64::NAN
+        } else {
+            wins / d.len() as f64
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// summary.md
+// ---------------------------------------------------------------------------
+
+type Metric = (&'static str, usize, fn(&RunResult) -> f64);
+/// A summary column: name, decimals, extractor.
+type Column = (String, usize, Box<dyn Fn(&RunResult) -> f64>);
+
+fn metrics() -> Vec<Metric> {
+    vec![
+        ("PnL@V", 0, |r| r.pnl_v),
+        ("PnL@mark", 0, |r| r.pnl_mark),
+        ("Sharpe@V", 2, |r| r.sharpe_v),
+        ("spread", 0, |r| r.spread_pnl),
+        ("adverse", 0, |r| r.adverse_pnl),
+        ("inventory", 0, |r| r.inventory_pnl),
+        ("fees", 0, |r| r.fees),
+        ("fills", 0, |r| r.fills as f64),
+        ("inv sd", 1, |r| r.inv_sd),
+        ("max DD@V", 0, |r| r.max_dd_v),
+    ]
+}
+
+pub struct SummaryInput<'a> {
+    pub base: &'a BaseConfig,
+    pub configs: &'a [RunConfig],
+    pub strategies: &'a [String],
+    pub skipped: &'a [String],
+    pub seeds: &'a [u64],
+    pub fee_cases: &'a [String],
+}
+
+pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
+    let base = inp.base;
+    let baseline = &base.bench.baseline;
+    let horizons = &base.sim.markout_horizons;
+    let mut o = String::new();
+    let _ = writeln!(o, "# Bench summary\n");
+    let _ = writeln!(o, "- {}", base.session_header());
     for l in base.fee_header() {
-        let _ = writeln!(out, "{l}");
+        let _ = writeln!(o, "- {l}");
     }
     let _ = writeln!(
-        out,
-        "{:<8} {:<10} {:>5} {:>10} {:>10} {:>8} {:>7} {:>7} {:>9} {:>9} {:>7}",
-        "strategy",
-        "regime",
-        "runs",
-        "pnl@V",
-        "pnl@mark",
-        "fees",
-        "fills",
-        "inv_sd",
-        format!("mo@mid{}", h[0]),
-        format!("mo@V{}", h[hi]),
-        "dd@V"
+        o,
+        "- eval seeds {}..{} (n = {} per cell); tuning seeds 0..{} are never used here",
+        inp.seeds[0],
+        inp.seeds[inp.seeds.len() - 1] + 1,
+        inp.seeds.len(),
+        base.bench.n_tune
     );
-    let mut keys: Vec<(String, String)> = rows
-        .iter()
-        .map(|r| (r.id.strategy.clone(), r.id.regime.clone()))
-        .collect();
-    keys.dedup();
-    for (st, rg) in keys {
-        let g: Vec<&RunResult> = rows
-            .iter()
-            .filter(|r| r.id.strategy == st && r.id.regime == rg)
-            .collect();
-        let m = |f: &dyn Fn(&RunResult) -> f64| mean(g.iter().map(|r| f(r)));
+    let _ = writeln!(
+        o,
+        "- baseline for paired comparisons: `{baseline}`{}",
+        if baseline == "naive_tuned" {
+            format!(
+                " (half-spread {} ticks, frozen by `tune-naive`)",
+                base.naive.tuned_half_spread
+            )
+        } else {
+            String::new()
+        }
+    );
+    if !inp.skipped.is_empty() {
         let _ = writeln!(
-            out,
-            "{:<8} {:<10} {:>5} {:>10.1} {:>10.1} {:>8.1} {:>7.1} {:>7.2} {:>9.3} {:>9.3} {:>7.1}",
-            st,
-            rg,
-            g.len(),
-            m(&|r| r.pnl_v),
-            m(&|r| r.pnl_mark),
-            m(&|r| r.fees),
-            m(&|r| r.fills as f64),
-            m(&|r| r.inv_sd),
-            m(&|r| r.markout_mid[0]),
-            m(&|r| r.markout_v[hi]),
-            m(&|r| r.max_dd_v),
+            o,
+            "- not implemented yet, skipped: {}",
+            inp.skipped.join(", ")
         );
     }
-    out
+    let _ = writeln!(
+        o,
+        "- cells are mean ± 95% CI (t-distribution) over seeds; PnL in tick·lot; \
+         PnL@V = spread + adverse + inventory − fees; markouts in ticks/lot"
+    );
+
+    let mut mcols: Vec<Column> = metrics()
+        .into_iter()
+        .map(|(n, p, f)| {
+            (
+                n.to_string(),
+                p,
+                Box::new(f) as Box<dyn Fn(&RunResult) -> f64>,
+            )
+        })
+        .collect();
+    if let Some(i) = horizons
+        .iter()
+        .position(|&h| h == base.toxicity.markout_horizon_steps)
+    {
+        mcols.insert(
+            8,
+            (
+                format!("mo@mid{}", horizons[i]),
+                2,
+                Box::new(move |r: &RunResult| r.markout_mid[i]),
+            ),
+        );
+        mcols.insert(
+            9,
+            (
+                format!("mo@V{}", horizons[i]),
+                2,
+                Box::new(move |r: &RunResult| r.markout_v[i]),
+            ),
+        );
+    }
+
+    let sections: [(&str, bool); 2] = [
+        ("Tuning regimes", false),
+        ("Held-out regime (reported separately)", true),
+    ];
+    for fee in inp.fee_cases {
+        let _ = writeln!(o, "\n## Fee case `{fee}`");
+        for (title, heldout) in sections {
+            let regimes: Vec<&RunConfig> = inp
+                .configs
+                .iter()
+                .filter(|c| c.regime.heldout == heldout)
+                .collect();
+            if regimes.is_empty() {
+                continue;
+            }
+            let _ = writeln!(o, "\n### {title}\n");
+            let _ = write!(o, "| regime | strategy |");
+            for (n, _, _) in &mcols {
+                let _ = write!(o, " {n} |");
+            }
+            let _ = write!(o, "\n|---|---|");
+            for _ in &mcols {
+                let _ = write!(o, "---|");
+            }
+            o.push('\n');
+            for c in &regimes {
+                for st in inp.strategies {
+                    let g: Vec<&RunResult> = rows
+                        .iter()
+                        .filter(|r| {
+                            r.id.fee_case == *fee
+                                && r.id.regime == c.regime.name
+                                && r.id.strategy == *st
+                        })
+                        .collect();
+                    let _ = write!(o, "| {} | {st} |", c.regime.name);
+                    for (_, p, f) in &mcols {
+                        let _ = write!(o, " {} |", Ci::of(g.iter().map(|r| f(r))).fmt(*p));
+                    }
+                    o.push('\n');
+                }
+            }
+            let others: Vec<&String> = inp.strategies.iter().filter(|s| *s != baseline).collect();
+            if others.is_empty() {
+                continue;
+            }
+            let _ = writeln!(
+                o,
+                "\nPaired vs `{baseline}` (same seed): Δ = strategy − baseline\n\n\
+                 | regime | strategy | ΔPnL@V | t | win rate | ΔPnL@mark | t | win rate |\n\
+                 |---|---|---|---|---|---|---|---|"
+            );
+            for c in &regimes {
+                let series = |st: &str, f: fn(&RunResult) -> f64| -> Vec<(u64, f64)> {
+                    rows.iter()
+                        .filter(|r| {
+                            r.id.fee_case == *fee
+                                && r.id.regime == c.regime.name
+                                && r.id.strategy == st
+                        })
+                        .map(|r| (r.id.seed, f(r)))
+                        .collect()
+                };
+                for st in &others {
+                    let pv = paired(&series(st, |r| r.pnl_v), &series(baseline, |r| r.pnl_v));
+                    let pm = paired(
+                        &series(st, |r| r.pnl_mark),
+                        &series(baseline, |r| r.pnl_mark),
+                    );
+                    let _ = writeln!(
+                        o,
+                        "| {} | {st} | {} | {:+.2} | {:.0}% | {} | {:+.2} | {:.0}% |",
+                        c.regime.name,
+                        pv.diff.fmt(0),
+                        pv.t,
+                        100.0 * pv.win_rate,
+                        pm.diff.fmt(0),
+                        pm.t,
+                        100.0 * pm.win_rate
+                    );
+                }
+            }
+        }
+    }
+    o
+}
+
+// ---------------------------------------------------------------------------
+// tune-naive: grid search on TUNING seeds only
+// ---------------------------------------------------------------------------
+
+pub struct TuneResult {
+    /// Global choice: maximises PnL@V averaged over the tuning regimes.
+    pub best: f64,
+    pub table: String,
+}
+
+/// Grid-search naive's half-spread over `grid` on `configs` (tuning regimes,
+/// never the held-out one) × `seeds` (tuning seeds), base fees.
+pub fn tune_naive(
+    configs: &[RunConfig],
+    grid: &[f64],
+    seeds: &[u64],
+    threads: usize,
+) -> TuneResult {
+    let mut jobs = Vec::new();
+    for c in configs {
+        assert!(
+            !c.regime.heldout,
+            "tune-naive must not see the held-out regime"
+        );
+        for &h in grid {
+            let mut c = c.clone();
+            c.base.naive.half_spread = h;
+            jobs.push(c);
+        }
+    }
+    let means: Vec<Ci> = par_map(&jobs, 1, |c| {
+        let rows = par_map(seeds, threads, |&s| {
+            run_one(c, "naive", s).expect("valid config")
+        });
+        Ci::of(rows.iter().map(|r| r.pnl_v))
+    });
+    let at = |ri: usize, hi: usize| means[ri * grid.len() + hi];
+    let mut t = String::from("| half-spread |");
+    for c in configs {
+        let _ = write!(t, " {} |", c.regime.name);
+    }
+    t.push_str(" mean over regimes |\n|---|");
+    for _ in configs {
+        t.push_str("---|");
+    }
+    t.push_str("---|\n");
+    let mut best = (f64::NEG_INFINITY, grid[0]);
+    let per_regime_best: Vec<usize> = (0..configs.len())
+        .map(|ri| {
+            (0..grid.len())
+                .max_by(|&a, &b| at(ri, a).mean.total_cmp(&at(ri, b).mean))
+                .unwrap()
+        })
+        .collect();
+    for (hi, &h) in grid.iter().enumerate() {
+        let _ = write!(t, "| {h} |");
+        let mut sum = 0.0;
+        for (ri, &best_hi) in per_regime_best.iter().enumerate() {
+            let ci = at(ri, hi);
+            sum += ci.mean;
+            let mark = if best_hi == hi { " **(best)**" } else { "" };
+            let _ = write!(t, " {}{mark} |", ci.fmt(0));
+        }
+        let pooled = sum / configs.len() as f64;
+        if pooled > best.0 {
+            best = (pooled, h);
+        }
+        let _ = writeln!(t, " {pooled:.0} |");
+    }
+    TuneResult {
+        best: best.1,
+        table: t,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calibration (docs/CALIBRATION.md): environment statistics for naive at a
+// fixed half-spread on tuning seeds. Never runs any other strategy.
+// ---------------------------------------------------------------------------
+
+pub fn calibration_header() -> String {
+    "| regime | spread med | one-sided % | \\|mid−V\\| | naive share % | naive fills | informed taker % | stale % | naive PnL@V (t) | timeouts |\n\
+     |---|---|---|---|---|---|---|---|---|---|"
+        .into()
+}
+
+/// One calibration row: naive at its configured half-spread over `seeds`.
+pub fn calibration_row(label: &str, cfg: &RunConfig, seeds: &[u64], threads: usize) -> String {
+    let rows = par_map(seeds, threads, |&s| {
+        run_one(cfg, "naive", s).expect("valid config")
+    });
+    let m = |f: &dyn Fn(&RunResult) -> f64| Ci::of(rows.iter().map(f)).mean;
+    let pnl: Vec<f64> = rows.iter().map(|r| r.pnl_v).collect();
+    let (pm, pse, pt) = mean_se_t(&pnl);
+    let quoted = rows.iter().filter(|r| r.first_quote_step.is_some()).count();
+    let timeouts = rows.iter().filter(|r| r.env.warmup_timeout).count();
+    format!(
+        "| {label} | {:.2} | {:.1} | {:.2} | {:.1} | {:.0} | {:.1} | {:.1} | {:.0} ± {:.0} ({:+.1}) | {timeouts}{} |",
+        m(&|r| r.env.spread_median),
+        m(&|r| r.env.one_sided_pct),
+        m(&|r| r.env.mid_v_abs),
+        m(&|r| r.env.mm_share_pct),
+        m(&|r| r.fills as f64),
+        m(&|r| r.env.informed_taker_pct),
+        m(&|r| r.env.stale_pct),
+        pm,
+        pse,
+        pt,
+        if quoted == rows.len() { String::new() } else { format!(", quoted in {quoted}/{}", rows.len()) },
+    )
 }

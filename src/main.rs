@@ -1,12 +1,14 @@
-//! CLI: `yubi-mm <run|bench|replay|validate> [options]`.
+//! CLI: `yubi-mm <run|bench|tune-naive|calibrate|replay|validate> [options]`.
 //!
 //! Argument parsing is hand-rolled to keep the dependency list at the five
 //! crates allowed by the spec (§2).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use yubi_mm::agent::build_strategy;
-use yubi_mm::bench::{results_csv, run_one, run_plan, summary_table, Plan};
+use yubi_mm::bench::{
+    fee_schedules, implemented_strategies, latency_csv, results_csv, run_bench, run_one,
+    summary_md, thread_count, tune_naive, Plan, SummaryInput,
+};
 use yubi_mm::config::{regime_path, BaseConfig, RunConfig};
 
 const USAGE: &str = "\
@@ -15,7 +17,10 @@ usage: yubi-mm <command> [options]
 commands:
   validate                 load and validate base.toml and every bench regime
   run                      one session, prints its results row
-  bench                    strategies x tuning regimes x eval seeds -> out/results.csv
+  bench                    strategies x regimes x eval seeds x fee cases
+                           -> out/{results.csv,summary.md,latency.csv}
+  tune-naive               grid-search naive's half-spread on tuning seeds
+  calibrate                environment statistics (docs/CALIBRATION.md)
   replay <file.cmds>       rebuild the engine from a recorded stream (milestone 10)
 
 options:
@@ -87,59 +92,130 @@ fn validate_all(a: &Args) -> Result<(BaseConfig, Vec<RunConfig>), String> {
     }
 }
 
-/// M4 bench: implemented strategies on the tuning (non-held-out) regimes,
-/// eval seeds, base fees. Writes `out/results.csv` and prints a summary.
+/// M5 bench (spec §8): implemented strategies × every regime × eval seeds
+/// × fee schedules. Writes results.csv, summary.md, latency.csv and prints
+/// the summary.
 fn bench(a: &Args, base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
-    let (strategies, skipped): (Vec<String>, Vec<String>) = base
-        .bench
-        .strategies
-        .iter()
-        .cloned()
-        .partition(|s| build_strategy(s, base).is_ok());
-    if !skipped.is_empty() {
-        println!(
-            "skipping strategies not implemented yet: {}",
-            skipped.join(", ")
-        );
-    }
-    let plan = Plan {
-        strategies,
-        regimes: runs
-            .iter()
-            .filter(|r| !r.regime.heldout)
-            .map(|r| r.regime.name.clone())
-            .collect(),
-        seeds: (base.bench.eval_seed_start..base.bench.eval_seed_start + base.bench.n_eval)
-            .collect(),
-    };
-    println!(
-        "M4 bench: {:?} x {:?} x seeds {}..{} (held-out regime and fee cases from M5)",
-        plan.strategies,
-        plan.regimes,
-        plan.seeds[0],
-        plan.seeds[plan.seeds.len() - 1] + 1
-    );
-    let started = std::time::Instant::now();
-    let rows = match run_plan(&a.config_dir, &plan) {
-        Ok(r) => r,
+    let (strategies, skipped) = implemented_strategies(base);
+    let fees = match fee_schedules(base) {
+        Ok(f) => f,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(1);
         }
     };
+    let seeds: Vec<u64> =
+        (base.bench.eval_seed_start..base.bench.eval_seed_start + base.bench.n_eval).collect();
+    let plan = Plan {
+        configs: runs,
+        strategies: strategies.clone(),
+        seeds: seeds.clone(),
+        fee_schedules: fees.clone(),
+        threads: base.bench.threads,
+    };
+    let started = std::time::Instant::now();
+    let out = match run_bench(&plan) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let elapsed = started.elapsed().as_secs_f64();
+    let fee_names: Vec<String> = fees.iter().map(|(n, _)| n.clone()).collect();
+    let summary = summary_md(
+        &SummaryInput {
+            base,
+            configs: runs,
+            strategies: &strategies,
+            skipped: &skipped,
+            seeds: &seeds,
+            fee_cases: &fee_names,
+        },
+        &out.rows,
+    );
+    let write = |name: &str, body: String| std::fs::write(a.out.join(name), body);
     if let Err(e) = std::fs::create_dir_all(&a.out)
-        .and_then(|_| std::fs::write(a.out.join("results.csv"), results_csv(base, &rows)))
+        .and_then(|_| write("results.csv", results_csv(base, &out.rows)))
+        .and_then(|_| write("summary.md", summary.clone()))
+        .and_then(|_| write("latency.csv", latency_csv(&out)))
     {
         eprintln!("error: cannot write {}: {e}", a.out.display());
         return ExitCode::from(1);
     }
-    print!("{}", summary_table(base, &rows));
+    print!("\n{summary}");
+    let timeouts = out.rows.iter().filter(|r| r.env.warmup_timeout).count();
+    if timeouts > 0 {
+        println!("\nwarmup_timeout in {timeouts} runs (MM started on priors)");
+    }
     println!(
-        "{} runs in {:.1} s -> {}",
-        rows.len(),
-        started.elapsed().as_secs_f64(),
-        a.out.join("results.csv").display()
+        "\n{} runs on {} threads in {elapsed:.1} s -> {}/{{results.csv,summary.md,latency.csv}}",
+        out.rows.len(),
+        thread_count(base.bench.threads),
+        a.out.display()
     );
+    ExitCode::SUCCESS
+}
+
+/// Grid-search naive's half-spread on the tuning regimes and TUNING seeds.
+fn tune(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
+    let tuning: Vec<RunConfig> = runs.iter().filter(|r| !r.regime.heldout).cloned().collect();
+    let seeds: Vec<u64> = (0..base.bench.n_tune).collect();
+    let started = std::time::Instant::now();
+    let r = tune_naive(&tuning, &base.naive.tune_grid, &seeds, base.bench.threads);
+    println!(
+        "naive PnL@V (mean ± 95% CI) on tuning seeds 0..{}, base fees; held-out regime excluded\n",
+        base.bench.n_tune
+    );
+    print!("{}", r.table);
+    println!(
+        "\nglobal choice (max mean PnL@V over tuning regimes): half-spread = {}",
+        r.best
+    );
+    println!(
+        "freeze in configs/base.toml: [naive] tuned_half_spread = {:.1}",
+        r.best
+    );
+    if (r.best - base.naive.tuned_half_spread).abs() > 1e-9 {
+        println!(
+            "NOTE: configured tuned_half_spread = {} differs from the search result",
+            base.naive.tuned_half_spread
+        );
+    }
+    println!("{:.1} s", started.elapsed().as_secs_f64());
+    ExitCode::SUCCESS
+}
+
+/// docs/CALIBRATION.md: naive at h = 1 on tuning seeds 0..50, every regime,
+/// plus the two sanity variants. Prints a markdown table.
+fn calibrate(runs: &[RunConfig]) -> ExitCode {
+    let seeds: Vec<u64> = (0..50).collect();
+    let started = std::time::Instant::now();
+    println!("naive h = 1, tuning seeds 0..50\n");
+    println!("{}", yubi_mm::bench::calibration_header());
+    for r in runs {
+        let mut c = r.clone();
+        c.base.naive.half_spread = 1.0;
+        let label = c.regime.name.clone();
+        println!("{}", yubi_mm::bench::calibration_row(&label, &c, &seeds, 0));
+        if label == "calm" {
+            let mut v = c.clone();
+            v.regime.traders.informed.count = 0;
+            println!(
+                "{}",
+                yubi_mm::bench::calibration_row("calm, no informed", &v, &seeds, 0)
+            );
+        }
+        if label == "toxic" {
+            let mut v = c.clone();
+            v.regime.traders.noise.count = 0;
+            println!(
+                "{}",
+                yubi_mm::bench::calibration_row("toxic, informed only", &v, &seeds, 0)
+            );
+        }
+    }
+    println!("\n{:.1} s", started.elapsed().as_secs_f64());
     ExitCode::SUCCESS
 }
 
@@ -187,7 +263,7 @@ fn main() -> ExitCode {
         }
     };
     match a.command.as_str() {
-        "validate" | "bench" | "run" | "replay" => {
+        "validate" | "bench" | "run" | "replay" | "calibrate" | "tune-naive" => {
             println!(
                 "configs OK: base + {} regimes [{}]",
                 runs.len(),
@@ -217,6 +293,8 @@ fn main() -> ExitCode {
                 "validate" => ExitCode::SUCCESS,
                 "bench" => bench(&a, &base, &runs),
                 "run" => run_once(&a),
+                "calibrate" => calibrate(&runs),
+                "tune-naive" => tune(&base, &runs),
                 _ => {
                     let _ = &a.positional;
                     println!("`{}` is not implemented yet (see spec §12)", a.command);

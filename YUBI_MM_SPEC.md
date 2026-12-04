@@ -137,7 +137,7 @@ Discrete steps. One step = `dt` seconds (config, default 0.1). In each step `t`:
 2. **Deliver actions** whose `arrival_step == t`, ordered by `(arrival_step, submit_seq)`. Each goes to the risk gate (if it belongs to the MM), then `engine.apply`, and the events are routed to their owners and the ledger.
 3. **Observe and decide.** Each participant receives a `MarketView`: the top N levels, the trades this step, its own open orders and inventory, and the step counter. It returns `Vec<Action>`, scheduled at `t + latency_i`. Participant order within the step is shuffled by the simulator's RNG stream.
 4. **Session control.** Status goes `PreOpen (0..post_only_step) → PostOnly (..open_step) → Open (..close_step) → Closed` via `SetStatus` at the configured steps (defaults 10 / 310 / 3310). LPs seed the book during `PostOnly`. At `close − flatten_window` the MM enters flatten mode. At close, all resting orders are cancelled, and leftover inventory is marked at `V_close` and reported separately.
-5. **MM warmup** *(M1 review)*. Counted from `open_step`. The MM only observes (its estimators update, it sends no orders) until **both** `sim.warmup_steps` (default 300) have passed **and** `sim.warmup_min_trades` (default 30) public trades have been observed, whichever comes later. All MM metrics (§8) start at its first quote. If the trade count is never reached, the MM never quotes and the run reports zero fills.
+5. **MM warmup** *(M1 review)*. Counted from `open_step`. The MM only observes (its estimators update, it sends no orders) until **both** `sim.warmup_steps` (default 300) have passed **and** `sim.warmup_min_trades` (default 30) public trades have been observed, whichever comes later. All MM metrics (§8) start at its first quote. **Timeout** *(M4 review)*: if `sim.warmup_max_steps` (default 600) pass first, warmup ends anyway, the MM starts on its priors, and the run records `warmup_timeout = 1` in `results.csv` (the bench prints the count).
 
 **Implementation notes (M4).** Status changes happen in step 4 of step `t` when `status_at(t+1)` differs, so the status in force during step `t` is `status_at(t)`. Actions still queued at close are never delivered. Events reach participants with the counterparty's account and order id **redacted** (`AccountId(0)`, `OrderId(0)`): an agent learns that it traded, not with whom, so fills cannot reveal the informed trader. Market-maker actions dropped during warmup are counted (`warmup_dropped`). The engine and `ledger.check_conservation()` run every step when `sim.check_invariants`, and the full ledger reconciliation runs at close. Stream ids are `(kind << 32) | index_within_kind`, so a participant's stream does not shift when other kinds or the market maker change.
 
@@ -151,8 +151,10 @@ Discrete steps. One step = `dt` seconds (config, default 0.1). In each step `t`:
 
 | Agent | Behaviour | Role |
 |---|---|---|
-| `LiquidityProvider` ×K | Rests limit orders at `V ± Exp(offset_mean)` ticks and cancels with probability `p_cancel` per step | Background depth; competes with the MM |
+| `LiquidityProvider` ×K | Rests post-only limits at `V̂ ± Exp(offset_mean)` ticks, where `V̂ = V + N(0, v_noise)` per order; never moves a resting order, only cancels with probability `p_cancel` per step, so its quotes go stale; latency ≥ `sim.mm_latency` (validated) *(calibration, M4 review)* | Background depth; competes with the MM |
 | `NoiseTrader` | Poisson(`λ_noise`) market/IOC orders, random side, size ~ Geometric | Uninformed flow the MM profits from |
+
+Parameters are calibrated against written targets in `docs/CALIBRATION.md` (tuning seeds only, naive only).
 | `InformedTrader` | Sees `V + N(0, σ_signal)`; takes the touch when the edge beats θ **plus the taker fee per lot in ticks at that price** (M3 review): buys if `V̂ − ask > θ + fee(ask)`, sells if `bid − V̂ > θ + fee(bid)` | **Toxic flow** |
 | `MomentumTrader` | Trades in the direction of the EWMA of recent mid returns when it exceeds a threshold | Trend-chasing flow |
 | `Sniper` | Low latency; after a fundamental jump, IOCs any quote on the wrong side of the new `V`, **fee-aware like `InformedTrader`** (M3 review) | **Adversarial** stale-quote picker |
@@ -274,8 +276,9 @@ Pre-trade checks, rejecting with a reason that is logged and counted:
 ## 8. Metrics and benchmark harness
 
 **Per run (`metrics.rs`):**
-- final and MTM PnL; PnL split into spread capture minus adverse selection minus fees, plus inventory PnL;
-- Sharpe on per-step MTM changes, scaled to session length (document the scaling);
+- final and MTM PnL; PnL split into spread capture minus adverse selection minus fees, plus inventory PnL. *Exact identity (M5):* `pnl_v = spread + adverse + inventory − fees`, with per fill (sign s, q lots, price p, step f, mark mid m_f, h = `toxicity.markout_horizon_steps`) `spread = s·q·(m_f − p)`, `adverse = s·q·(V_{f+h} − m_f)`, `inventory = s·q·(V_T − V_{f+h})`;
+- Sharpe on per-step MTM@V changes over the active window, `mean/sd·√n`: a per-session Sharpe, not annualised;
+- fill ratio = fills per quote message (Place/Replace);
 - max drawdown;
 - fill count and fill ratio;
 - **mean markout at h ∈ {1, 10, 50} steps, against both `mark_mid` and `V`** *(M3 review)*: per lot, `±(ref_{t+h} − p)`, over fills whose horizon matured before close;
@@ -287,10 +290,12 @@ Pre-trade checks, rejecting with a reason that is logged and counted:
 **`bench`:** strategies `[naive, as, as_tox, (as_tox_logreg)]` × regimes × seeds, for the base fee schedule and each `bench.fee_cases` entry *(M1 review)*. The summary header prints each schedule's fee per lot in ticks at the reference price, so the fee scale is visible next to the spreads. MM metrics start at the MM's first quote (§4.1).
 - Seeds `0..N_tune` are used for any manual tuning. Report on **disjoint seeds** `1000..1000+N_eval`, plus `heldout_flash`.
 - Parallelize runs with `std::thread::scope`, and collect results sorted by `(strategy, regime, seed)` so the output is deterministic.
-- **Statistics:** mean ± 95% CI (t-distribution) per metric. **Paired** difference vs `naive` on the same seed, with a paired t-statistic and win rate.
+- **Statistics:** mean ± 95% CI (t-distribution) per metric. **Paired** difference vs `bench.baseline` on the same seed, with a paired t-statistic and win rate (ties count ½).
+- **Baseline** *(M4 review)*: `naive_tuned`, the naive quoter with its half-spread grid-searched over `naive.tune_grid` ({1..5} ticks) by `tune-naive` on the **tuning** regimes and **tuning seeds** only, and frozen in `naive.tuned_half_spread`. One global value (maximising PnL@V averaged over the tuning regimes), not per regime: a per-regime value would give the baseline regime knowledge no strategy has, and none exists for the held-out regime. The untuned `naive` (h = 2) is still reported.
+- **Sizing** *(M4 review)*: 100 eval seeds per regime (`1000..1100`), 50 tuning seeds, a 5,000-step (500 s) open session, base fees and every fee case; the held-out regime is reported in its own section.
 - **Outputs:** `out/results.csv` (one row per run), `out/summary.md` (the tables pasted into SUBMISSION.md) and `out/latency.csv`, plus a printed summary table on stdout.
 
-**Time budget (MUST):** default `make run` sizing is about 20 eval seeds × 5 regimes × 3 strategies, with steps per session sized so the full pipeline including the cold Docker build fits in **< 150 s on 2 vCPUs**. `make bench-full` runs a larger configuration (not used by the evaluator).
+**Time budget (MUST):** *(M4 review: 100 eval seeds; `make run` ≤ 60 s locally, pulls excluded)* default `make run` sizing was about 20 eval seeds × 5 regimes × 3 strategies, with steps per session sized so the full pipeline including the cold Docker build fits in **< 150 s on 2 vCPUs**. `make bench-full` runs a larger configuration (not used by the evaluator).
 
 ---
 

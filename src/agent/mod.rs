@@ -105,6 +105,11 @@ pub fn build_strategy(
 ) -> Result<Box<dyn Agent>, String> {
     match name {
         "naive" => Ok(Box::new(naive::NaiveMM::new(cfg))),
+        "naive_tuned" => Ok(Box::new(naive::NaiveMM::with_half_spread(
+            cfg,
+            "naive_tuned",
+            cfg.naive.tuned_half_spread,
+        ))),
         other => Err(format!("strategy {other:?} is not implemented yet")),
     }
 }

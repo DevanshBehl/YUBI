@@ -175,9 +175,12 @@ pub struct SimConfig {
     pub close_step: u64,
     /// MM warmup, counted from `open_step`: the MM only observes (estimators
     /// update, no quotes) until BOTH `warmup_steps` have passed AND
-    /// `warmup_min_trades` public trades have been observed.
+    /// `warmup_min_trades` public trades have been observed, or until
+    /// `warmup_max_steps` have passed, whichever comes first: on that timeout
+    /// the MM starts on its priors and the run records `warmup_timeout`.
     pub warmup_steps: u64,
     pub warmup_min_trades: u64,
+    pub warmup_max_steps: u64,
     /// MM enters flatten mode at `close_step - flatten_window`.
     pub flatten_window: u64,
     /// Depth (levels per side) of the `MarketView` given to participants.
@@ -208,8 +211,13 @@ pub struct MmConfig {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NaiveConfig {
-    /// Quotes at `mid ± half_spread` ticks.
+    /// Quotes at `mid ± half_spread` ticks (the untuned `naive`).
     pub half_spread: f64,
+    /// Grid searched by `tune-naive` on tuning seeds (ticks).
+    pub tune_grid: Vec<f64>,
+    /// `naive_tuned`'s half-spread: the grid point `tune-naive` picked,
+    /// frozen here by hand (M5 review).
+    pub tuned_half_spread: f64,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -301,6 +309,8 @@ pub struct BenchConfig {
     pub eval_seed_start: u64,
     pub n_eval: u64,
     pub strategies: Vec<String>,
+    /// Strategy every other one is compared against, paired by seed.
+    pub baseline: String,
     /// Regime names, resolved to `configs/regimes/<name>.toml`.
     pub regimes: Vec<String>,
     /// Worker threads; 0 = `available_parallelism`.
@@ -318,7 +328,7 @@ pub struct FeeCase {
     pub taker_fee_bps: f64,
 }
 
-pub const STRATEGIES: &[&str] = &["naive", "as", "as_tox", "as_tox_logreg"];
+pub const STRATEGIES: &[&str] = &["naive_tuned", "naive", "as", "as_tox", "as_tox_logreg"];
 
 // ---------------------------------------------------------------------------
 // Regime config
@@ -401,8 +411,11 @@ pub struct TradersConfig {
 pub struct LiquidityProviderConfig {
     pub count: u32,
     pub latency: u64,
-    /// Rest at `V ± Exp(offset_mean)` ticks.
+    /// Rest at `V̂ ± Exp(offset_mean)` ticks, where `V̂ = V + N(0, v_noise)`
+    /// is drawn independently per order: LPs do not track `V` perfectly.
     pub offset_mean: f64,
+    /// Standard deviation of the LP's view of `V` (ticks), per order.
+    pub v_noise: f64,
     /// Per-order, per-step cancel probability.
     pub p_cancel: f64,
     /// New orders per step per LP is Poisson(orders_per_step).
@@ -569,8 +582,12 @@ impl BaseConfig {
         );
         p.req(s.flatten_window > 0, "sim.flatten_window must be > 0");
         p.req(
-            s.warmup_steps + s.flatten_window < s.close_step.saturating_sub(s.open_step),
-            "sim.warmup_steps + sim.flatten_window must be shorter than the open session \
+            s.warmup_max_steps >= s.warmup_steps,
+            "sim.warmup_max_steps must be >= sim.warmup_steps",
+        );
+        p.req(
+            s.warmup_max_steps + s.flatten_window < s.close_step.saturating_sub(s.open_step),
+            "sim.warmup_max_steps + sim.flatten_window must be shorter than the open session \
              (the MM must get to quote)",
         );
         p.req(s.book_depth > 0, "sim.book_depth must be > 0");
@@ -669,9 +686,19 @@ impl BaseConfig {
             );
         }
         p.req(
-            b.strategies.iter().any(|s| s == "naive"),
-            "bench.strategies must include \"naive\" (paired baseline)",
+            b.strategies.contains(&b.baseline),
+            format!(
+                "bench.baseline {:?} must be one of bench.strategies (paired baseline)",
+                b.baseline
+            ),
         );
+        let n = &self.naive;
+        p.pos("naive.half_spread", n.half_spread);
+        p.pos("naive.tuned_half_spread", n.tuned_half_spread);
+        p.req(!n.tune_grid.is_empty(), "naive.tune_grid must not be empty");
+        for &h in &n.tune_grid {
+            p.pos("naive.tune_grid[]", h);
+        }
         let mut names: Vec<&str> = Vec::new();
         for fc in &b.fee_cases {
             p.req(
@@ -728,7 +755,7 @@ impl BaseConfig {
         let s = &self.sim;
         format!(
             "session: PreOpen 0..{} | PostOnly {}..{} | Open {}..{} (warmup >= {} steps and >= {} \
-             public trades; flatten from {}) | Closed {}",
+             public trades, at most {} steps; flatten from {}) | Closed {}",
             s.post_only_step,
             s.post_only_step,
             s.open_step,
@@ -736,6 +763,7 @@ impl BaseConfig {
             s.close_step,
             s.warmup_steps,
             s.warmup_min_trades,
+            s.warmup_max_steps,
             s.close_step - s.flatten_window,
             s.close_step
         )
@@ -809,6 +837,7 @@ impl RegimeConfig {
         let lp = &t.liquidity_provider;
         p.latency("traders.liquidity_provider.latency", lp.latency);
         p.pos("traders.liquidity_provider.offset_mean", lp.offset_mean);
+        p.nonneg("traders.liquidity_provider.v_noise", lp.v_noise);
         p.unit("traders.liquidity_provider.p_cancel", lp.p_cancel);
         p.nonneg(
             "traders.liquidity_provider.orders_per_step",
@@ -903,17 +932,26 @@ impl RunConfig {
                 s.mm_latency, t.sniper.latency
             ),
         );
+        // Calibration: LPs are no faster than the MM, so their quotes can go
+        // stale relative to V while the MM's need not (docs/CALIBRATION.md).
+        p.req(
+            t.liquidity_provider.latency >= s.mm_latency,
+            format!(
+                "traders.liquidity_provider.latency ({}) must be >= sim.mm_latency ({})",
+                t.liquidity_provider.latency, s.mm_latency
+            ),
+        );
         if let Some(c) = &self.regime.fundamental.jump_cluster {
             // The whole cluster must land while the MM can be quoting: after the
             // minimum warmup and before flatten mode, whatever the seed draws.
             let (first, last) = self.cluster_start_bounds(c);
             let tradable_end = s.close_step - s.flatten_window;
             p.req(
-                first >= s.open_step + s.warmup_steps,
+                first >= s.open_step + s.warmup_max_steps,
                 format!(
                     "fundamental.jump_cluster can start at step {first}, before the MM warmup \
-                     ends (>= step {}); raise window_start_frac",
-                    s.open_step + s.warmup_steps
+                     is guaranteed over (step {}); raise window_start_frac",
+                    s.open_step + s.warmup_max_steps
                 ),
             );
             p.req(
@@ -1075,6 +1113,18 @@ mod tests {
     }
 
     #[test]
+    fn lp_no_faster_than_mm_is_required() {
+        let mut rc = run("calm");
+        rc.regime.traders.liquidity_provider.latency = rc.base.sim.mm_latency - 1;
+        let errs = rc.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("liquidity_provider.latency")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
     fn mm_slower_than_sniper_is_required() {
         let mut rc = run("calm");
         rc.base.sim.mm_latency = rc.regime.traders.sniper.latency - 1;
@@ -1110,8 +1160,12 @@ mod tests {
                 Box::new(|c| c.sim.post_only_step = c.sim.open_step),
             ),
             (
-                "warmup_steps",
-                Box::new(|c| c.sim.warmup_steps = c.sim.close_step - c.sim.open_step),
+                "warmup_max_steps",
+                Box::new(|c| c.sim.warmup_max_steps = c.sim.close_step - c.sim.open_step),
+            ),
+            (
+                "warmup_max_steps must be >=",
+                Box::new(|c| c.sim.warmup_max_steps = c.sim.warmup_steps - 1),
             ),
             (
                 "fee_cases",
@@ -1135,9 +1189,13 @@ mod tests {
                 Box::new(|c| c.bench.strategies.push("yolo".into())),
             ),
             (
-                "naive",
-                Box::new(|c| c.bench.strategies.retain(|s| s != "naive")),
+                "bench.baseline",
+                Box::new(|c| {
+                    let b = c.bench.baseline.clone();
+                    c.bench.strategies.retain(|s| *s != b)
+                }),
             ),
+            ("tune_grid", Box::new(|c| c.naive.tune_grid.clear())),
             (
                 "collar_ticks",
                 Box::new(|c| c.engine.collar_ticks = c.engine.initial_reference),

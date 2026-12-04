@@ -10,8 +10,9 @@ jump_sigma = 10.0                  # ticks
 
 [traders.liquidity_provider]
 count = 10
-latency = 1
+latency = 2                      # >= sim.mm_latency (validated)
 offset_mean = 3.0                # ticks from V, exponential
+v_noise = 2.0                    # sd of the LP's per-order view of V (ticks)
 p_cancel = 0.05
 orders_per_step = 0.3
 size_p = 0.3                     # size = 1 + Geometric(p)
@@ -20,7 +21,7 @@ max_resting = 10
 [traders.noise]
 count = 5
 latency = 1
-rate = 0.5                        # orders/s per trader
+rate = 1.0                        # orders/s per trader
 size_p = 0.4
 buy_prob = 0.5
 

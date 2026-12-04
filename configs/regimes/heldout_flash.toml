@@ -17,7 +17,7 @@ size_sigmas = 8.0                # |jump| ~ |N(8, 2)| × σ·√dt
 size_sd_sigmas = 2.0
 gap_min_s = 0.5                  # gaps between jumps ~ U[0.5 s, 2 s]
 gap_max_s = 2.0
-window_start_frac = 0.2          # first jump ~ U over [20%, 80%] of the tradable session
+window_start_frac = 0.25         # first jump ~ U over [25%, 80%] of the tradable session
 window_end_frac = 0.8
 down_prob = 0.5                  # crash down or up, 50/50
 burst_one_sided_prob = 0.9       # from the first jump, 90% of noise orders go the crash way ...
@@ -25,8 +25,9 @@ burst_duration_s = 30.0          # ... for 30 s
 
 [traders.liquidity_provider]
 count = 10
-latency = 1
+latency = 2                      # >= sim.mm_latency (validated)
 offset_mean = 3.0                # ticks from V, exponential
+v_noise = 2.0                    # sd of the LP's per-order view of V (ticks)
 p_cancel = 0.05
 orders_per_step = 0.3
 size_p = 0.3                     # size = 1 + Geometric(p)
@@ -35,7 +36,7 @@ max_resting = 10
 [traders.noise]
 count = 5
 latency = 1
-rate = 0.5                        # orders/s per trader
+rate = 1.0                        # orders/s per trader
 size_p = 0.4
 buy_prob = 0.5
 

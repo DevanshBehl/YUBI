@@ -1,31 +1,28 @@
-//! Calibration sanity checks (M4 review). These are not tuning targets: if
-//! one fails, the simulator is miscalibrated and that is reported, not tuned
-//! away.
+//! Calibration sanity checks (docs/CALIBRATION.md). These are not tuning
+//! targets for strategies: if one fails, the environment is miscalibrated and
+//! that is reported, not tuned away by loosening the test.
 //!
-//! * No informed traders: the naive MM's MTM@V is >= 0 on average over seeds
-//!   (uninformed flow pays the spread).
-//! * Only informed flow (no noise traders): its MTM@V is negative on average
-//!   (every fill it gets is adverse).
-//!
-//! Tuning seeds `0..N` (spec §8), calm regime otherwise unchanged.
+//! Over tuning seeds 0–49 (spec §8), with the shipped configs, the naive MM
+//! must quote in every run, and:
+//! * calm without informed traders: mean naive PnL@V has t > 3 (uninformed
+//!   flow pays the spread);
+//! * toxic with informed flow only (no noise traders): t < −3 (every fill is
+//!   adverse).
 
 use std::path::PathBuf;
-use yubi_mm::bench::run_one;
+use yubi_mm::bench::{mean_se_t, par_map, run_one};
 use yubi_mm::config::{regime_path, RunConfig};
 
-const SEEDS: u64 = 20;
-
-fn calm() -> RunConfig {
+fn load(regime: &str) -> RunConfig {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("configs");
-    RunConfig::load(&dir.join("base.toml"), &regime_path(&dir, "calm")).unwrap()
+    RunConfig::load(&dir.join("base.toml"), &regime_path(&dir, regime)).unwrap()
 }
 
-/// (mean, standard error, fills per run) of naive pnl@V over tuning seeds.
-/// Panics if the MM did not quote in every run: the check would be vacuous.
-fn naive_pnl_v(cfg: &RunConfig) -> (f64, f64, f64) {
-    let rows: Vec<_> = (0..SEEDS)
-        .map(|s| run_one(cfg, "naive", s).unwrap())
-        .collect();
+/// t-statistic of naive PnL@V over tuning seeds 0..50. Panics if the MM did
+/// not quote in every run: the check would be vacuous.
+fn naive_t(cfg: &RunConfig) -> f64 {
+    let seeds: Vec<u64> = (0..50).collect();
+    let rows = par_map(&seeds, 0, |&s| run_one(cfg, "naive", s).unwrap());
     let quoted = rows.iter().filter(|r| r.first_quote_step.is_some()).count();
     assert_eq!(
         quoted,
@@ -33,55 +30,36 @@ fn naive_pnl_v(cfg: &RunConfig) -> (f64, f64, f64) {
         "{}: the MM quoted in only {quoted} runs",
         cfg.regime.name
     );
-    let xs: Vec<f64> = rows.iter().map(|r| r.pnl_v).collect();
-    let n = xs.len() as f64;
-    let mean = xs.iter().sum::<f64>() / n;
-    let sd = (xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
-    let fills = rows.iter().map(|r| r.fills as f64).sum::<f64>() / n;
+    let pnl: Vec<f64> = rows.iter().map(|r| r.pnl_v).collect();
+    let (m, se, t) = mean_se_t(&pnl);
+    let fills = rows.iter().map(|r| r.fills as f64).sum::<f64>() / rows.len() as f64;
     eprintln!(
-        "{}: naive pnl@V mean {mean:.1} (se {:.1}, t {:.2}), fills/run {fills:.1}, per-seed {:?}",
-        cfg.regime.name,
-        sd / n.sqrt(),
-        mean / (sd / n.sqrt()),
-        xs.iter().map(|x| x.round() as i64).collect::<Vec<_>>()
+        "{}: naive pnl@V {m:.1} ± {se:.1} (t {t:.2}), {fills:.0} fills/run",
+        cfg.regime.name
     );
-    (mean, sd / n.sqrt(), fills)
+    t
 }
 
 #[test]
-fn no_informed_flow_naive_does_not_lose_on_average() {
-    let mut cfg = calm();
+fn calm_without_informed_flow_naive_wins() {
+    let mut cfg = load("calm");
     cfg.regime.name = "calm/no-informed".into();
     cfg.regime.traders.informed.count = 0;
-    let (mean, se, fills) = naive_pnl_v(&cfg);
+    let t = naive_t(&cfg);
     assert!(
-        fills >= 1.0,
-        "naive barely traded ({fills:.1} fills/run): the check would be vacuous"
-    );
-    assert!(
-        mean >= 0.0,
-        "miscalibrated: uninformed flow loses money on average ({mean:.1} ± {se:.1})"
+        t > 3.0,
+        "miscalibrated: uninformed flow does not pay the spread (t = {t:.2})"
     );
 }
 
 #[test]
-fn only_informed_flow_naive_loses_on_average() {
-    let mut cfg = calm();
-    cfg.regime.name = "calm/informed-only".into();
+fn toxic_with_only_informed_flow_naive_loses() {
+    let mut cfg = load("toxic");
+    cfg.regime.name = "toxic/informed-only".into();
     cfg.regime.traders.noise.count = 0;
-    // Without noise flow the market prints ~17 public trades per session, so
-    // the warmup's 30-trade condition never clears and the MM never quotes
-    // (found at M4; reported, not tuned). Warmup is a separate rule from what
-    // this test checks, so only its trade-count part is switched off here; the
-    // 300-step part stays.
-    cfg.base.sim.warmup_min_trades = 0;
-    let (mean, se, fills) = naive_pnl_v(&cfg);
+    let t = naive_t(&cfg);
     assert!(
-        fills >= 1.0,
-        "naive barely traded ({fills:.1} fills/run): the check would be vacuous"
-    );
-    assert!(
-        mean < 0.0,
-        "miscalibrated: informed-only flow is profitable ({mean:.1} ± {se:.1})"
+        t < -3.0,
+        "miscalibrated: informed-only flow is not adverse (t = {t:.2})"
     );
 }

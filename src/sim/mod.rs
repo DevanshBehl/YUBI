@@ -30,7 +30,7 @@ use crate::engine::{
     SequencedCommand, Side,
 };
 use crate::ledger::{Fees, Ledger};
-use crate::metrics::{MmTracker, RunId, RunResult, Totals};
+use crate::metrics::{EnvTracker, MmTracker, RunId, RunResult, Totals};
 use crate::risk::RiskGate;
 use fundamental::Fundamental;
 use latency::LatencyQueue;
@@ -82,6 +82,8 @@ enum Who {
 
 struct Participant {
     who: Who,
+    /// Stream kind (`stream::*`), or 0 for the MM.
+    kind: u64,
     account: AccountId,
     latency: u64,
     /// Own events since the last `on_step`.
@@ -110,6 +112,7 @@ fn population(
     let dt = cfg.base.sim.dt;
     let mut ps = vec![Participant {
         who: Who::Mm(strategy),
+        kind: 0,
         account: account_of(MM),
         latency: cfg.base.sim.mm_latency,
         inbox: Vec::new(),
@@ -121,6 +124,7 @@ fn population(
                 let n = ps.len();
                 ps.push(Participant {
                     who: Who::Trader(make(rng)),
+                    kind,
                     account: account_of(n),
                     latency,
                     inbox: Vec::new(),
@@ -291,6 +295,8 @@ fn to_command(action: Action, account: AccountId) -> Command {
 /// Everything one session produces.
 pub struct SessionOutput {
     pub result: RunResult,
+    /// MM decision latency: wall-clock, so kept out of `result`.
+    pub latency: crate::metrics::LatencyStats,
     /// Every command applied, in order (for replay, M10).
     pub commands: usize,
     pub v_path_len: usize,
@@ -310,6 +316,9 @@ pub struct Simulation<'a> {
     seq: u64,
     last_trade: Option<Price>,
     tracker: MmTracker,
+    env: EnvTracker,
+    /// The MM's active window (warmup over, market open) has started.
+    active: bool,
 }
 
 impl<'a> Simulation<'a> {
@@ -342,6 +351,8 @@ impl<'a> Simulation<'a> {
             seq: 0,
             last_trade: None,
             tracker: MmTracker::default(),
+            env: EnvTracker::default(),
+            active: false,
         })
     }
 
@@ -377,9 +388,16 @@ impl<'a> Simulation<'a> {
                     });
                     self.last_trade = Some(price);
                     owners = [Some(maker_account), Some(taker_account)];
-                    if maker_account == mm || taker_account == mm {
+                    let mm_in = maker_account == mm || taker_account == mm;
+                    if mm_in {
                         let mm_bought = (taker_account == mm) == (taker_side == Side::Buy);
                         self.tracker.fill(step, mm_bought, price, qty);
+                    }
+                    if self.active {
+                        let informed = index_of(taker_account)
+                            .and_then(|i| self.participants.get(i))
+                            .is_some_and(|p| p.kind == stream::INFORMED);
+                        self.env.trade(qty, mm_in, informed);
                     }
                 }
                 Event::Accepted { account, .. }
@@ -459,6 +477,19 @@ impl<'a> Simulation<'a> {
             // 3. Observe and decide.
             let can_quote =
                 self.warmup.observe(t, self.engine.status(), tape.len()) && t < s.close_step;
+            self.active = can_quote;
+            if can_quote {
+                let book = self.engine.book();
+                let fee = self.cfg.base.engine.initial_reference as f64
+                    * self.ledger.fees().taker_tenth_bps as f64
+                    / 100_000.0;
+                self.env.sample(
+                    v,
+                    book.best_bid(),
+                    book.best_ask(),
+                    self.cfg.regime.traders.informed.theta + fee,
+                );
+            }
             let public = PublicStateRef(public_state(
                 self.cfg,
                 &self.engine,
@@ -500,7 +531,14 @@ impl<'a> Simulation<'a> {
                 let p = &mut self.participants[i];
                 let inbox = std::mem::take(&mut p.inbox);
                 let actions = match &mut p.who {
-                    Who::Mm(agent) => agent.on_step(&view, &inbox),
+                    Who::Mm(agent) => {
+                        let clock = std::time::Instant::now();
+                        let a = agent.on_step(&view, &inbox);
+                        self.tracker
+                            .decision_ns
+                            .push(clock.elapsed().as_nanos() as u64);
+                        a
+                    }
                     Who::Trader(tr) => tr.on_step(&view, &world, &inbox),
                 };
                 let latency = p.latency;
@@ -553,11 +591,19 @@ impl<'a> Simulation<'a> {
             public_trades: self.warmup.trades_seen(),
             v_close,
         };
-        let result =
-            self.tracker
-                .finish(id, &s.markout_horizons, self.cfg.base.risk.max_inv, totals);
+        let env = self.env.finish(self.warmup.timed_out());
+        let latency = self.tracker.latency();
+        let result = self.tracker.finish(
+            id,
+            &s.markout_horizons,
+            self.cfg.base.toxicity.markout_horizon_steps,
+            self.cfg.base.risk.max_inv,
+            totals,
+            env,
+        );
         SessionOutput {
             result,
+            latency,
             commands: self.seq as usize,
             v_path_len: s.close_step as usize,
         }

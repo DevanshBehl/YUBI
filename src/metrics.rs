@@ -10,6 +10,27 @@
 //! Metrics start at the MM's first quote (§4.1 step 5). Leftover inventory at
 //! close is marked at `V_close` in `pnl_v` and at the closing mark in
 //! `pnl_mark`; `close_inv` reports it separately.
+//!
+//! **PnL decomposition (exact).** For each fill (sign `s` = +1 bought, −1
+//! sold, `q` lots, price `p`, at step `f`; `m_f` the mark mid after that
+//! step's deliveries; `h` = `toxicity.markout_horizon_steps`; `V_T` = `V` at
+//! close):
+//!
+//! ```text
+//! spread    = Σ s·q·(m_f − p)              what the quote earned vs mid
+//! adverse   = Σ s·q·(V_{f+h} − m_f)        where V went within h (< 0: toxic)
+//! inventory = Σ s·q·(V_T − V_{f+h})        holding the position afterwards
+//! pnl_v     = spread + adverse + inventory − fees
+//! ```
+//!
+//! (`V_{f+h}` is capped at `V_T`.) The identity holds because
+//! `pnl_v = cash + inv·V_T = Σ s·q·(V_T − p) − fees`.
+//!
+//! **Sharpe** is on per-step changes of MTM@V over the active window (first
+//! quote to close): `mean/sd · √n`, i.e. scaled to one session, not annualised.
+//!
+//! **Decision latency** (`Instant` around each `on_step`) is collected
+//! separately and never enters `results.csv`, which stays deterministic.
 
 use std::fmt::Write as _;
 
@@ -38,6 +59,34 @@ pub struct MmTracker {
     pub gate_rejects: u64,
     pub engine_rejects: u64,
     pub warmup_dropped: u64,
+    /// Wall-clock ns per `on_step` call of the MM (not deterministic).
+    pub decision_ns: Vec<u64>,
+}
+
+/// Decision-latency percentiles for one run (ns).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LatencyStats {
+    pub calls: u64,
+    pub p50_ns: u64,
+    pub p99_ns: u64,
+    pub max_ns: u64,
+}
+
+impl LatencyStats {
+    pub fn from_samples(xs: &[u64]) -> Self {
+        if xs.is_empty() {
+            return Self::default();
+        }
+        let mut v = xs.to_vec();
+        v.sort_unstable();
+        let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+        LatencyStats {
+            calls: v.len() as u64,
+            p50_ns: q(0.5),
+            p99_ns: q(0.99),
+            max_ns: v[v.len() - 1],
+        }
+    }
 }
 
 impl MmTracker {
@@ -86,7 +135,51 @@ impl MmTracker {
         dd
     }
 
-    pub fn finish(&self, id: RunId, horizons: &[u64], max_inv: i64, totals: Totals) -> RunResult {
+    pub fn latency(&self) -> LatencyStats {
+        LatencyStats::from_samples(&self.decision_ns)
+    }
+
+    /// `(spread, adverse, inventory)`, see the module docs.
+    fn decompose(&self, h: u64, v_close: f64) -> (f64, f64, f64) {
+        let (mut sp, mut ad, mut inv) = (0.0, 0.0, 0.0);
+        for f in &self.fills {
+            let q = f.sign * f.qty as f64;
+            let t = f.step as usize;
+            let m = self.mark_x2.get(t).map_or(f.price, |&x| x as f64 / 2.0);
+            let vh = self.v.get(t + h as usize).copied().unwrap_or(v_close);
+            sp += q * (m - f.price);
+            ad += q * (vh - m);
+            inv += q * (v_close - vh);
+        }
+        (sp, ad, inv)
+    }
+
+    fn sharpe(series: &[f64]) -> f64 {
+        let d: Vec<f64> = series.windows(2).map(|w| w[1] - w[0]).collect();
+        if d.len() < 2 {
+            return f64::NAN;
+        }
+        let n = d.len() as f64;
+        let m = d.iter().sum::<f64>() / n;
+        let sd = (d.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+        if sd == 0.0 {
+            f64::NAN
+        } else {
+            m / sd * n.sqrt()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish(
+        &self,
+        id: RunId,
+        horizons: &[u64],
+        decomp_h: u64,
+        max_inv: i64,
+        totals: Totals,
+        env: EnvStats,
+    ) -> RunResult {
+        let (spread_pnl, adverse_pnl, inventory_pnl) = self.decompose(decomp_h, totals.v_close);
         let from = self.first_quote.map_or(self.v.len(), |s| s as usize);
         let inv = &self.inv[from.min(self.inv.len())..];
         let n = inv.len().max(1) as f64;
@@ -98,7 +191,16 @@ impl MmTracker {
             pnl_v: totals.pnl_v,
             pnl_mark: totals.pnl_mark,
             fees: totals.fees,
+            spread_pnl,
+            adverse_pnl,
+            inventory_pnl,
+            sharpe_v: Self::sharpe(&self.mtm_v[lo..]),
             fills: self.fills.len() as u64,
+            fill_ratio: if self.quotes == 0 {
+                f64::NAN
+            } else {
+                self.fills.len() as f64 / self.quotes as f64
+            },
             maker_qty: totals.maker_qty,
             taker_qty: totals.taker_qty,
             close_inv: totals.close_inv,
@@ -128,8 +230,98 @@ impl MmTracker {
             first_quote_step: self.first_quote,
             public_trades: totals.public_trades,
             v_close: totals.v_close,
+            env,
         }
     }
+}
+
+/// Environment diagnostics (docs/CALIBRATION.md), over the MM's active
+/// window: from the end of warmup to close.
+#[derive(Debug, Default)]
+pub struct EnvTracker {
+    spreads: Vec<u64>,
+    steps: u64,
+    one_sided: u64,
+    mid_v_abs_sum: f64,
+    stale: u64,
+    public_lots: u64,
+    mm_lots: u64,
+    taker_lots: u64,
+    informed_taker_lots: u64,
+}
+
+impl EnvTracker {
+    /// One active step, after deliveries. `gap` is `θ + taker fee` in ticks.
+    pub fn sample(&mut self, v: f64, bid: Option<u64>, ask: Option<u64>, gap: f64) {
+        self.steps += 1;
+        match (bid, ask) {
+            (Some(b), Some(a)) => {
+                self.spreads.push(a - b);
+                self.mid_v_abs_sum += ((a + b) as f64 / 2.0 - v).abs();
+            }
+            _ => self.one_sided += 1,
+        }
+        let stale_ask = ask.is_some_and(|a| (a as f64) < v - gap);
+        let stale_bid = bid.is_some_and(|b| b as f64 > v + gap);
+        if stale_ask || stale_bid {
+            self.stale += 1;
+        }
+    }
+
+    /// One fill in the active window.
+    pub fn trade(&mut self, qty: u64, mm_involved: bool, informed_taker: bool) {
+        self.public_lots += qty;
+        self.taker_lots += qty;
+        if mm_involved {
+            self.mm_lots += qty;
+        }
+        if informed_taker {
+            self.informed_taker_lots += qty;
+        }
+    }
+
+    pub fn finish(&mut self, warmup_timeout: bool) -> EnvStats {
+        self.spreads.sort_unstable();
+        let two_sided = self.spreads.len();
+        let ratio = |a: u64, b: u64| {
+            if b == 0 {
+                f64::NAN
+            } else {
+                a as f64 / b as f64
+            }
+        };
+        EnvStats {
+            spread_median: if two_sided == 0 {
+                f64::NAN
+            } else {
+                self.spreads[two_sided / 2] as f64
+            },
+            one_sided_pct: 100.0 * ratio(self.one_sided, self.steps),
+            mid_v_abs: if two_sided == 0 {
+                f64::NAN
+            } else {
+                self.mid_v_abs_sum / two_sided as f64
+            },
+            stale_pct: 100.0 * ratio(self.stale, self.steps),
+            public_lots: self.public_lots,
+            mm_share_pct: 100.0 * ratio(self.mm_lots, self.public_lots),
+            informed_taker_pct: 100.0 * ratio(self.informed_taker_lots, self.taker_lots),
+            warmup_timeout,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvStats {
+    pub spread_median: f64,
+    pub one_sided_pct: f64,
+    pub mid_v_abs: f64,
+    pub stale_pct: f64,
+    pub public_lots: u64,
+    pub mm_share_pct: f64,
+    pub informed_taker_pct: f64,
+    /// Warmup ended on `sim.warmup_max_steps` before enough public trades.
+    pub warmup_timeout: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -161,7 +353,13 @@ pub struct RunResult {
     pub pnl_v: f64,
     pub pnl_mark: f64,
     pub fees: f64,
+    pub spread_pnl: f64,
+    pub adverse_pnl: f64,
+    pub inventory_pnl: f64,
+    pub sharpe_v: f64,
     pub fills: u64,
+    /// Fills per quote message (Place/Replace).
+    pub fill_ratio: f64,
     pub maker_qty: u64,
     pub taker_qty: u64,
     pub close_inv: i64,
@@ -181,6 +379,7 @@ pub struct RunResult {
     pub first_quote_step: Option<u64>,
     pub public_trades: u64,
     pub v_close: f64,
+    pub env: EnvStats,
 }
 
 /// Fixed-precision float so the CSV is byte-stable across runs.
@@ -194,7 +393,8 @@ fn f(x: f64) -> String {
 
 pub fn csv_header(horizons: &[u64]) -> String {
     let mut h = String::from(
-        "strategy,regime,seed,fee_case,pnl_v,pnl_mark,fees,fills,maker_qty,taker_qty,close_inv,\
+        "strategy,regime,seed,fee_case,pnl_v,pnl_mark,fees,spread_pnl,adverse_pnl,inventory_pnl,\
+         sharpe_v,fills,fill_ratio,maker_qty,taker_qty,close_inv,\
          inv_mean,inv_sd,inv_max_abs,pct_at_cap,max_dd_v,max_dd_mark",
     );
     for k in horizons {
@@ -206,6 +406,10 @@ pub fn csv_header(horizons: &[u64]) -> String {
     h.push_str(
         ",quotes,messages,gate_rejects,engine_rejects,warmup_dropped,first_quote_step,public_trades,v_close",
     );
+    h.push_str(
+        ",warmup_timeout,env_spread_median,env_one_sided_pct,env_mid_v_abs,env_stale_pct,\
+         env_public_lots,env_mm_share_pct,env_informed_taker_pct",
+    );
     h
 }
 
@@ -213,7 +417,7 @@ impl RunResult {
     pub fn csv_row(&self) -> String {
         let r = self;
         let mut s = format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.id.strategy,
             r.id.regime,
             r.id.seed,
@@ -221,7 +425,12 @@ impl RunResult {
             f(r.pnl_v),
             f(r.pnl_mark),
             f(r.fees),
+            f(r.spread_pnl),
+            f(r.adverse_pnl),
+            f(r.inventory_pnl),
+            f(r.sharpe_v),
             r.fills,
+            f(r.fill_ratio),
             r.maker_qty,
             r.taker_qty,
             r.close_inv,
@@ -246,6 +455,19 @@ impl RunResult {
             r.first_quote_step.map_or(String::new(), |x| x.to_string()),
             r.public_trades,
             f(r.v_close)
+        );
+        let e = &r.env;
+        let _ = write!(
+            s,
+            ",{},{},{},{},{},{},{},{}",
+            u8::from(e.warmup_timeout),
+            f(e.spread_median),
+            f(e.one_sided_pct),
+            f(e.mid_v_abs),
+            f(e.stale_pct),
+            e.public_lots,
+            f(e.mm_share_pct),
+            f(e.informed_taker_pct)
         );
         s
     }
