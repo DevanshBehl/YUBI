@@ -12,6 +12,7 @@ make validate   # load and validate every config
 cargo run --release -- tune-naive   # naive half-spread grid search (tuning seeds)
 cargo run --release -- tune-as      # A–S global gamma search (tuning seeds)
 cargo run --release -- tune-tox     # as_tox (alpha, kappa, pull_threshold) grid (tuning seeds)
+cargo run --release -- select       # SUBMISSION.md final-agent rule (tuning seeds)
 make bench-full                     # + fee cases -> out-full/, docs/RESULTS_FEES.md
 cargo run --release -- calibrate    # environment statistics, docs/CALIBRATION.md
 ```
@@ -197,6 +198,96 @@ Read honestly:
   control).
 - Nothing was re-tuned after these numbers.
 
+### Toxicity layer v2: one pre-declared round (M9 review)
+
+The v1 results above are kept as they were. The v2 diagnosis and changes were
+written into spec §5.5 before any v2 run:
+- **Absolute gate:** the layer acts only while the own-fill markout EWMA is
+  below −1 × the own half-spread.
+- **Compliance governor:** pulls are allowed only while running presence is
+  ≥ 60%, counting in-flight steps as absent.
+- **Control `as_widen`:** A–S + 1 tick per side.
+
+α, κ, pull_threshold and γ stayed frozen; nothing was re-tuned.
+
+Eval seeds 1000–1099, base fees, paired on the same seed
+(`make bench-full`):
+
+| regime | strategy | met | ΔPnL@V vs `as` (t) | vs `naive_tuned` (t) | Δadverse vs `as` | presence % | pulled % | gate open % |
+|---|---|---|---|---|---|---|---|---|
+| calm | as_widen | 100% | −328 (−17.4) | −44 (−1.0) | +128 | 98.2 | – | – |
+| calm | as_tox (v1) | 100% | −270 (−10.4) | +15 (+0.3) | −50 | 68.9 | 26.9 | – |
+| calm | as_tox_v2 | 100% | +15 (+1.5) | +299 (+6.6) | −2 | 93.5 | 0.1 | 0.1 |
+| calm | as_tox_logreg (v1) | 100% | −330 (−19.7) | −46 (−1.0) | +125 | 97.9 | 0.0 | – |
+| calm | as_tox_logreg_v2 | 100% | +3 (+0.3) | +288 (+6.2) | +1 | 93.6 | 0.0 | 0.3 |
+| trending | as_widen | 100% | +4 (+0.1) | −266 (−0.8) | +227 | 97.2 | – | – |
+| trending | as_tox (v1) | 100% | −186 (−3.3) | −455 (−1.3) | −89 | 68.7 | 26.5 | – |
+| trending | as_tox_v2 | 100% | −30 (−0.9) | −299 (−0.9) | +2 | 92.2 | 0.4 | 0.6 |
+| trending | as_tox_logreg (v1) | 100% | +93 (+2.2) | −177 (−0.5) | +241 | 97.0 | 0.0 | – |
+| trending | as_tox_logreg_v2 | 100% | −9 (−0.3) | −279 (−0.8) | −1 | 92.6 | 0.0 | 0.5 |
+| volatile | as_widen | 100% | +97 (+1.1) | +361 (+1.4) | +117 | 88.5 | – | – |
+| volatile | as_tox (v1) | **93% FAILING** | +1655 (+11.4) | +1919 (+6.7) | +2050 | 58.1 | 33.5 | – |
+| volatile | as_tox_v2 | 100% | +144 (+1.1) | +407 (+1.5) | +146 | 83.5 | 4.4 | 6.5 |
+| volatile | as_tox_logreg (v1) | 100% | +515 (+3.9) | +779 (+2.8) | +1040 | 86.8 | 0.5 | – |
+| volatile | as_tox_logreg_v2 | 100% | +153 (+1.7) | +417 (+1.5) | +288 | 86.9 | 0.1 | 4.4 |
+| toxic | as_widen | 100% | +357 (+7.2) | +972 (+4.4) | +607 | 93.8 | – | – |
+| toxic | as_tox (v1) | 99% | +1182 (+13.7) | +1798 (+7.7) | +1587 | 60.6 | 33.7 | – |
+| toxic | as_tox_v2 | 100% | −15 (−0.3) | +601 (+2.6) | +3 | 85.9 | 4.0 | 5.0 |
+| toxic | as_tox_logreg (v1) | 100% | +1050 (+14.9) | +1665 (+7.3) | +1528 | 92.2 | 1.7 | – |
+| toxic | as_tox_logreg_v2 | 100% | +53 (+1.1) | +668 (+3.0) | +59 | 88.8 | 0.7 | 4.7 |
+| **heldout_flash** | as_widen | 100% | −2 (−0.1) | +15 (+0.1) | +385 | 97.1 | – | – |
+| **heldout_flash** | as_tox (v1) | 97% | +137 (+2.7) | +154 (+1.4) | +354 | 64.8 | 30.7 | – |
+| **heldout_flash** | as_tox_v2 | 100% | +25 (+0.8) | +42 (+0.4) | +13 | 91.7 | 0.6 | 0.8 |
+| **heldout_flash** | as_tox_logreg (v1) | 100% | +68 (+1.9) | +85 (+0.8) | +463 | 96.9 | 0.0 | – |
+| **heldout_flash** | as_tox_logreg_v2 | 100% | +30 (+1.1) | +47 (+0.4) | +4 | 92.2 | 0.0 | 0.7 |
+
+Read honestly:
+- **The gate fixes v1's failure modes by mostly switching the layer off.**
+  It opens on only 0.1–6.5% of quoting steps, even in toxic flow: the
+  1 s markout against the mid rarely exceeds the ~2-tick own half-spread. So
+  v2 behaves almost exactly like A–S:
+  - calm, trending and held-out are within noise of `as` (|t| ≤ 1.5);
+  - presence is back to 84–94%, with 100% of runs met everywhere;
+  - **v1's large toxic and volatile gains are gone** (toxic −15 and +53 vs
+    `as`).
+  - c = 1 was fixed in advance and is not revisited here.
+- **The governor never had to act at the frozen settings** (blocked on
+  ≤ 0.04% of steps), because the gate rarely lets a pull start. Its
+  guarantee is shown by the property test and by the stress test (gate
+  forced open, pull threshold 0): there v1 drops below 50% presence and v2
+  stays at or above it.
+- **`as_widen` separates logreg's prediction from plain widening:**
+  - **In calm,** `as_widen` loses −328 vs `as` and v1 `as_tox_logreg` loses
+    −330. The logreg's calm loss is entirely what one tick of widening
+    costs.
+  - **In toxic,** `as_widen` gains +357 (t 7.2) but `as_tox_logreg` gains
+    +1050, and its Δadverse is 2.5× larger (+1528 vs +607). Volatile shows
+    the same pattern (+515 vs +97). So beyond widening, the logreg's
+    side-specific widening, sizing and lean do add value where flow is
+    toxic.
+- **No version is good in every regime.** v1 wins big in toxic flow and
+  loses in calm. v2 is A–S. `as_widen` trades calm for toxic.
+
+### Submitted agent
+
+The rule was declared in SUBMISSION.md before any v2 run (tuning seeds,
+obligation met in all tuning regimes, then the highest mean paired ΔPnL@V
+vs `naive_tuned`). It selected **`as_tox` (v1)**: mean +752 on tuning seeds,
+ahead of `as_tox_logreg` +510, `as_tox_logreg_v2` +156, `as` +124 and
+`as_tox_v2` +119. Every candidate met the obligation in all four tuning
+regimes, but `as_tox` only just (96% of runs in volatile and toxic).
+
+It is now `bench.default_agent` (the `run` default) and is in `make run`.
+Its eval numbers, as they came out:
+- **vs `naive_tuned`:** calm +15 (t 0.3), trending −455 (−1.3), volatile
+  +1919 (+6.7), toxic +1798 (+7.7), held-out +154 (+1.4).
+- **Obligation:** it **FAILS volatile on eval seeds (93% of runs met, under
+  the 95% bar)**. Held-out meets it at 97%.
+
+The rule rewards mean PnL once the obligation is met on tuning seeds, and the
+agent it chose has a thin compliance margin that does not hold out of
+sample. The rule was not changed after seeing this.
+
 ## Build timing (re-measured at the M2 review)
 
 "Cold" means both pinned base images removed (`docker rmi` by image id) and
@@ -225,6 +316,7 @@ has no remote); record the job-summary number here after the first push.*
 | **M7**: `make run`, no build cache, 3,000 sessions | 103 s: crates.io index ≈ 34 s + downloads/compile ≈ 46 s, bench 12.8 s on 12 threads (21–32 s when the laptop was loaded); bench alone on 2 vCPUs (`docker run --cpus=2`): **50.1 s** |
 | **M8**: `make run`, no build cache, 2,000 sessions, base fees | 81 s: crates.io index and downloads ≈ 47 s, compile ≈ 12 s after that, bench 8.3 s on 12 threads; bench alone on 2 vCPUs: **34.2 s**. `make bench-full` (with fee cases, 4,000 sessions): 37 s on 12 threads |
 | **M9**: `make run`, no build cache, 1,500 sessions (naive_tuned, as, as_tox), base fees | 37 s: crates.io ≈ 8 s, downloads/compile ≈ 14 s, bench 7.0 s on 12 threads; bench alone on 2 vCPUs: **26.6 s**. `make bench-full` (6 strategies × 2 fee cases, 6,000 sessions): 58.8 s on 12 threads |
+| **M9 v2**: `make run` (naive_tuned, as, as_tox = default agent), 1,500 sessions | bench 6.5 s on 12 threads, **26.0 s on 2 vCPUs**; `make bench-full` (9 strategies × 2 fee cases, 9,000 sessions): 64.6 s on 12 threads |
 | **Fully cold `make run` (pull + build + run)** | **≈ 360–375 s** |
 
 On this link the rust pull alone exceeds the 3-minute budget; build+run uses

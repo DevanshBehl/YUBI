@@ -23,6 +23,7 @@ commands:
   tune-naive               grid-search naive's half-spread on tuning seeds
   tune-as                  pick A–S's global gamma on tuning seeds
   tune-tox                 pick as_tox's (alpha, kappa, pull_threshold) on tuning seeds
+  select                   apply the SUBMISSION.md final-agent rule on tuning seeds
   calibrate                environment statistics (docs/CALIBRATION.md)
   replay <file.cmds>       rebuild the engine from a recorded stream (milestone 10)
 
@@ -30,7 +31,7 @@ options:
   --config-dir <dir>       config directory (default: configs)
   --regime <name>          regime for `run` (default: calm)
   --seed <u64>             master seed for `run` (default: 1000)
-  --strategy <name>        strategy for `run` (default: naive)
+  --strategy <name>        strategy for `run` (default: bench.default_agent)
   --out <dir>              output directory (default: out)
   --full                   bench: also run every bench.fee_cases schedule
   --fees-report <file>     bench --full: also write the summary there
@@ -43,7 +44,7 @@ struct Args {
     config_dir: PathBuf,
     regime: String,
     seed: u64,
-    strategy: String,
+    strategy: Option<String>,
     out: PathBuf,
     full: bool,
     fees_report: Option<PathBuf>,
@@ -58,7 +59,7 @@ fn parse_args() -> Result<Args, String> {
         config_dir: PathBuf::from("configs"),
         regime: "calm".into(),
         seed: 1000,
-        strategy: "naive".into(),
+        strategy: None,
         out: PathBuf::from("out"),
         full: false,
         fees_report: None,
@@ -73,7 +74,7 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|e| format!("--seed: {e}"))?
             }
-            "--strategy" => a.strategy = value("--strategy")?,
+            "--strategy" => a.strategy = Some(value("--strategy")?),
             "--out" => a.out = value("--out")?.into(),
             "--full" => a.full = true,
             "--fees-report" => a.fees_report = Some(value("--fees-report")?.into()),
@@ -394,6 +395,80 @@ fn tune_tox(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Final agent selection (SUBMISSION.md, declared before any v2 run): on
+/// tuning seeds and regimes, base fees, among `bench.select_candidates` that
+/// meet the obligation in ALL tuning regimes, the highest mean over regimes
+/// of the paired ΔPnL@V vs `bench.baseline`.
+fn select(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
+    let tuning: Vec<RunConfig> = runs.iter().filter(|r| !r.regime.heldout).cloned().collect();
+    let seeds: Vec<u64> = (0..base.bench.n_tune).collect();
+    let cands = &base.bench.select_candidates;
+    let baseline = &base.bench.baseline;
+    let started = std::time::Instant::now();
+    let mut jobs = Vec::new();
+    for (ci, c) in cands.iter().enumerate() {
+        for (ri, rc) in tuning.iter().enumerate() {
+            for &s in &seeds {
+                jobs.push((ci, c.clone(), ri, rc, s));
+            }
+        }
+    }
+    let rows = yubi_mm::bench::par_map(&jobs, base.bench.threads, |(ci, c, ri, rc, s)| {
+        let r = run_one(rc, c, *s).expect("valid config");
+        (*ci, *ri, *s, r.pnl_v, r.obligation_met)
+    });
+    let bi = cands.iter().position(|c| c == baseline).expect("validated");
+    let series = |ci: usize, ri: usize| -> Vec<(u64, f64)> {
+        rows.iter()
+            .filter(|r| r.0 == ci && r.1 == ri)
+            .map(|r| (r.2, r.3))
+            .collect()
+    };
+    let met = |ci: usize, ri: usize| {
+        let g: Vec<_> = rows.iter().filter(|r| r.0 == ci && r.1 == ri).collect();
+        g.iter().filter(|r| r.4).count() as f64 / g.len() as f64
+    };
+    let min_met = base.obligation.min_met_rate;
+    print!("| strategy |");
+    for rc in &tuning {
+        print!(" {} ΔPnL@V (t), met |", rc.regime.name);
+    }
+    println!(" mean Δ | all regimes met |");
+    println!("|---|{}---|---|", "---|".repeat(tuning.len()));
+    let mut best: Option<(usize, f64)> = None;
+    for (ci, cand) in cands.iter().enumerate() {
+        let mut sum = 0.0;
+        let mut all_met = true;
+        print!("| {cand} |");
+        for ri in 0..tuning.len() {
+            let p = yubi_mm::bench::paired(&series(ci, ri), &series(bi, ri));
+            let m = met(ci, ri);
+            all_met &= m >= min_met;
+            sum += p.diff.mean;
+            print!(" {:+.0} ({:+.1}), {:.0}% |", p.diff.mean, p.t, 100.0 * m);
+        }
+        let mean = sum / tuning.len() as f64;
+        println!(" {mean:+.0} | {} |", if all_met { "yes" } else { "**no**" });
+        if all_met && best.is_none_or(|(_, b)| mean > b) {
+            best = Some((ci, mean));
+        }
+    }
+    let Some((ci, mean)) = best else {
+        eprintln!("no candidate meets the obligation in all tuning regimes");
+        return ExitCode::from(1);
+    };
+    println!(
+        "\nselected (tuning seeds 0..{}, base fees): {} (mean paired ΔPnL@V vs {baseline} {mean:+.0})",
+        base.bench.n_tune, cands[ci]
+    );
+    println!(
+        "freeze in configs/base.toml: [bench] default_agent = \"{}\" (and keep it in bench.strategies)",
+        cands[ci]
+    );
+    println!("{:.1} s", started.elapsed().as_secs_f64());
+    ExitCode::SUCCESS
+}
+
 /// docs/CALIBRATION.md: naive at h = 1 on tuning seeds 0..50, every regime,
 /// plus the two sanity variants. Prints a markdown table.
 fn calibrate(runs: &[RunConfig]) -> ExitCode {
@@ -436,7 +511,11 @@ fn run_once(a: &Args) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    match run_one(&cfg, &a.strategy, a.seed) {
+    let strategy = a
+        .strategy
+        .as_deref()
+        .unwrap_or(&cfg.base.bench.default_agent);
+    match run_one(&cfg, strategy, a.seed) {
         Ok(r) => {
             println!(
                 "{}",
@@ -472,7 +551,7 @@ fn main() -> ExitCode {
     };
     match a.command.as_str() {
         "validate" | "bench" | "run" | "replay" | "calibrate" | "tune-naive" | "tune-as"
-        | "tune-tox" => {
+        | "tune-tox" | "select" => {
             println!(
                 "configs OK: base + {} regimes [{}]",
                 runs.len(),
@@ -507,6 +586,7 @@ fn main() -> ExitCode {
                 "tune-naive" => tune(&base, &runs),
                 "tune-as" => tune_as(&base, &runs),
                 "tune-tox" => tune_tox(&base, &runs),
+                "select" => select(&base, &runs),
                 _ => {
                     let _ = &a.positional;
                     println!("`{}` is not implemented yet (see spec §12)", a.command);

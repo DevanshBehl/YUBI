@@ -58,3 +58,33 @@ disclosures as they arise, so none is lost.
   edge over `as` is likely that near-constant widening rather than
   prediction. This was not separated out (it would need an "A–S + constant
   widening" control).
+
+## Final agent selection rule (declared before any v2 run, M9 review)
+
+- **Candidates:** every implemented MM strategy, namely `naive_tuned`,
+  `naive`, `as`, `as_gamma0`, `as_widen`, `as_tox`, `as_tox_logreg`,
+  `as_tox_v2` and `as_tox_logreg_v2`.
+- **Data:** tuning seeds 0–49, the four tuning regimes (held-out excluded),
+  base fees.
+- **Rule:**
+  1. Keep only strategies that meet the §7.1 obligation (≥ 95% of runs) in
+     **all** four tuning regimes.
+  2. Among them, pick the highest **mean over the four regimes of the paired
+     ΔPnL@V against `naive_tuned`** (same seed). `naive_tuned` itself scores
+     0.
+- **Outcome:** that strategy becomes the submitted default agent
+  (`bench.default_agent`, the `run` default) and goes into `make run`. Its
+  eval and held-out numbers are reported as they come out, with no further
+  changes. `yubi-mm select` implements the rule.
+- **Result:** `yubi-mm select` (tuning seeds, 18.7 s) chose **`as_tox`
+  (v1)**:
+  - mean paired ΔPnL@V vs `naive_tuned` +752; runner-up `as_tox_logreg`
+    +510;
+  - met the obligation in all tuning regimes, but at only 96% of runs in
+    volatile and toxic.
+- **Eval, as it came out:** it **fails the obligation in volatile (93% of
+  runs met)**. Held-out meets it at 97%. PnL vs `naive_tuned`: calm +15,
+  trending −455, volatile +1919, toxic +1798, held-out +154.
+- **Not changed after seeing this.** The rule ranks by PnL once the tuning
+  obligation is met and has no safety margin, so it chose the agent with the
+  thinnest compliance margin.

@@ -31,7 +31,8 @@ use super::{Action, Agent, AgentReport, MarketView};
 use crate::config::BaseConfig;
 use crate::engine::{Event, MarketStatus, Qty, Side};
 use crate::estimators::{IntensityEstimator, SigmaEstimator, Source};
-use crate::toxicity::{tox_sizes, ToxModel, Toxicity};
+use crate::metrics::two_sided_quote;
+use crate::toxicity::{gate_open, tox_sizes, Governor, ToxModel, Toxicity};
 
 /// The §5.5 toxicity layer's state and parameters inside an A–S agent.
 struct ToxLayer {
@@ -50,6 +51,17 @@ struct ToxLayer {
     /// Slow EWMA of each side's score: the kill switch's toxicity input.
     slow: [f64; 2],
     a_slow: f64,
+    /// v2 (§5.5, M9 review): absolute gate `c` and compliance governor;
+    /// `None` for v1.
+    v2: Option<V2>,
+}
+
+struct V2 {
+    gate_c: f64,
+    governor: Governor,
+    max_spread: u64,
+    gate_steps: u64,
+    blocked_steps: u64,
 }
 
 /// `(r, δ)` from the A–S formulas. `γ = 0` is the limit `γ → 0`: `r = s`
@@ -91,6 +103,8 @@ pub struct AvellanedaStoikov {
     sigma_sum: f64,
     k_sum: f64,
     a_sum: f64,
+    /// `as_widen` (M9 review control): fixed extra ticks on each model quote.
+    widen: f64,
 }
 
 impl AvellanedaStoikov {
@@ -127,7 +141,41 @@ impl AvellanedaStoikov {
             sigma_sum: 0.0,
             k_sum: 0.0,
             a_sum: 0.0,
+            widen: 0.0,
         }
+    }
+
+    /// `as_widen` (M9 review): A–S with each model quote widened by a fixed
+    /// `avellaneda.widen_ticks`, then rounded and clamped like A–S. The
+    /// control that separates `as_tox_logreg`'s prediction from widening.
+    pub fn widened(cfg: &BaseConfig) -> Self {
+        let mut a = Self::with_gamma(cfg, "as_widen", cfg.avellaneda.gamma);
+        a.widen = cfg.avellaneda.widen_ticks;
+        a
+    }
+
+    /// `as_tox_v2` / `as_tox_logreg_v2` (§5.5 v2): the v1 layer, frozen
+    /// parameters, behind the absolute toxicity gate and the compliance
+    /// governor.
+    pub fn with_toxicity_v2(cfg: &BaseConfig, model: ToxModel) -> Self {
+        let mut a = Self::with_toxicity(cfg, model);
+        a.name = match model {
+            ToxModel::Score => "as_tox_v2",
+            ToxModel::Logreg => "as_tox_logreg_v2",
+        };
+        let t = &cfg.toxicity;
+        let l = a.tox.as_mut().expect("with_toxicity sets the layer");
+        l.v2 = Some(V2 {
+            gate_c: t.gate_c,
+            governor: Governor::new(
+                cfg.sim.mm_latency,
+                cfg.obligation.min_presence + t.governor_margin,
+            ),
+            max_spread: cfg.obligation.max_spread_ticks,
+            gate_steps: 0,
+            blocked_steps: 0,
+        });
+        a
     }
 
     /// `as_tox` / `as_tox_logreg` (§5.5): A–S at the frozen γ plus the
@@ -153,6 +201,7 @@ impl AvellanedaStoikov {
             score_sum: 0.0,
             slow: [0.0; 2],
             a_slow: 1.0 - 0.5f64.powf(cfg.sim.dt / t.kill_score_halflife_s),
+            v2: None,
         });
         a
     }
@@ -163,6 +212,18 @@ impl AvellanedaStoikov {
             (
                 l.tox.features(),
                 [l.tox.score(Side::Buy), l.tox.score(Side::Sell)],
+            )
+        })
+    }
+
+    /// v2: `(gate open now, governor allows pulls now)`; `None` otherwise.
+    /// The gate uses the half-spread of the last plain A–S quote.
+    pub fn v2_state(&self) -> Option<(u64, u64, bool)> {
+        self.tox.as_ref().and_then(|l| l.v2.as_ref()).map(|v| {
+            (
+                v.governor.present,
+                v.governor.measured,
+                v.governor.allows_pulls(),
             )
         })
     }
@@ -217,6 +278,17 @@ impl Agent for AvellanedaStoikov {
                 .map(|o| o.price)
         };
         self.prev_quotes = (own(Side::Buy).max(), own(Side::Sell).min());
+        // v2 governor: the agent's own running §7.1 presence, measured on the
+        // same steps and by the same test as `metrics` (before any return).
+        if let Some(l) = self.tox.as_mut() {
+            if let Some(v) = l.v2.as_mut() {
+                if view.can_quote && !view.flatten {
+                    let present = two_sided_quote(&view.own_orders, l.min_lots)
+                        .is_some_and(|q| q.spread <= v.max_spread && q.comparable(l.size_ratio));
+                    v.governor.observe(present);
+                }
+            }
+        }
         if !view.can_quote || view.kill_switch {
             return Vec::new();
         }
@@ -224,51 +296,73 @@ impl Agent for AvellanedaStoikov {
         let est = self.intensity.estimate();
         let tau = self.flatten_start.saturating_sub(view.step) as f64 * self.dt;
         let s = view.mark_mid();
-        let (mut r, delta) = as_model(s, view.inventory, self.gamma, sigma, est.k, tau);
-        let mut model = (r - delta / 2.0, r + delta / 2.0);
+        let (r, delta) = as_model(s, view.inventory, self.gamma, sigma, est.k, tau);
+        let (min_spread, max_spread) = (self.min_spread, self.max_spread);
+        let quote = |model: (f64, f64)| {
+            let centre = (model.0 + model.1) / 2.0;
+            match max_spread {
+                Some(max) => clamp_to_obligation(
+                    model,
+                    centre,
+                    min_spread,
+                    max,
+                    view.best_bid(),
+                    view.best_ask(),
+                ),
+                None => (
+                    super::quoting::round_quotes(
+                        model.0,
+                        model.1,
+                        min_spread,
+                        view.best_bid(),
+                        view.best_ask(),
+                    ),
+                    false,
+                ),
+            }
+        };
+        let w = self.widen;
+        let plain = quote((r - delta / 2.0 - w, r + delta / 2.0 + w));
+        let (mut q, mut bound) = plain;
         // Toxicity layer (§5.5): lean, widen the threatened side, size, pull.
-        // Not in flatten mode, where only reducing matters.
+        // Not in flatten mode, where only reducing matters. v2: only while
+        // the absolute gate is open, and pulls only while the governor allows.
         let mut sizes = [self.quote_size; 2];
         let mut pulled = [false; 2];
         if let Some(l) = self.tox.as_mut().filter(|_| !view.flatten) {
             let sc = [l.tox.score(Side::Buy), l.tox.score(Side::Sell)];
-            let lean = l.kappa * l.tox.features().flow_imbalance * sigma;
-            r += lean;
-            model = (
-                r - delta / 2.0 - l.alpha * sc[0],
-                r + delta / 2.0 + l.alpha * sc[1],
-            );
-            sizes = tox_sizes(self.quote_size, l.beta, sc, l.size_ratio, l.min_lots);
-            for i in 0..2 {
-                if view.step >= l.pulled_until[i] && sc[i] > l.pull_threshold {
-                    l.pulled_until[i] = view.step + l.cooldown.max(1);
+            l.score_sum += sc[0].max(sc[1]);
+            let (act, may_pull) = match l.v2.as_mut() {
+                None => (true, true),
+                Some(v) => {
+                    let h_own = plain.0.spread() as f64 / 2.0;
+                    let open = gate_open(l.tox.gate_markout(), v.gate_c, h_own);
+                    let allows = v.governor.allows_pulls();
+                    v.gate_steps += u64::from(open);
+                    v.blocked_steps += u64::from(open && !allows);
+                    (open, allows)
                 }
-                pulled[i] = view.step < l.pulled_until[i];
+            };
+            if !act || !may_pull {
+                // Gate shut or governor active: any pull ends now.
+                l.pulled_until = [view.step; 2];
+            }
+            if act {
+                let rl = r + l.kappa * l.tox.features().flow_imbalance * sigma;
+                (q, bound) = quote((
+                    rl - delta / 2.0 - l.alpha * sc[0],
+                    rl + delta / 2.0 + l.alpha * sc[1],
+                ));
+                sizes = tox_sizes(self.quote_size, l.beta, sc, l.size_ratio, l.min_lots);
+                for i in 0..2 {
+                    if may_pull && view.step >= l.pulled_until[i] && sc[i] > l.pull_threshold {
+                        l.pulled_until[i] = view.step + l.cooldown.max(1);
+                    }
+                    pulled[i] = view.step < l.pulled_until[i];
+                }
             }
             l.pulled_steps += u64::from(pulled[0] || pulled[1]);
-            l.score_sum += sc[0].max(sc[1]);
         }
-        let centre = (model.0 + model.1) / 2.0;
-        let (q, bound) = match self.max_spread {
-            Some(max) => clamp_to_obligation(
-                model,
-                centre,
-                self.min_spread,
-                max,
-                view.best_bid(),
-                view.best_ask(),
-            ),
-            None => (
-                super::quoting::round_quotes(
-                    model.0,
-                    model.1,
-                    self.min_spread,
-                    view.best_bid(),
-                    view.best_ask(),
-                ),
-                false,
-            ),
-        };
         self.quoting_steps += 1;
         self.clamp_steps += u64::from(bound);
         self.sources[est.source.index()] += 1;
@@ -305,6 +399,16 @@ impl Agent for AvellanedaStoikov {
             a_mean: self.a_sum / n,
             pulled_pct: self.tox.as_ref().map_or(f64::NAN, |l| pct(l.pulled_steps)),
             tox_score_mean: self.tox.as_ref().map_or(f64::NAN, |l| l.score_sum / n),
+            gate_pct: self
+                .tox
+                .as_ref()
+                .and_then(|l| l.v2.as_ref())
+                .map_or(f64::NAN, |v| pct(v.gate_steps)),
+            governor_pct: self
+                .tox
+                .as_ref()
+                .and_then(|l| l.v2.as_ref())
+                .map_or(f64::NAN, |v| pct(v.blocked_steps)),
         }
     }
 }

@@ -165,6 +165,8 @@ pub struct Toxicity {
     var_short: f64,
     var_long: f64,
     markout: [Option<f64>; 2],
+    /// v2 gate input: EWMA of the markout over all matured own fills.
+    markout_all: Option<f64>,
     // Previous step's top of book and mid.
     prev_top: Option<(Top, Top)>,
     prev_mid: Option<f64>,
@@ -196,6 +198,7 @@ impl Toxicity {
             var_short: 0.0,
             var_long: 0.0,
             markout: [None; 2],
+            markout_all: None,
             prev_top: None,
             prev_mid: None,
             z: std::array::from_fn(|_| ZScore::new(az, c.z_warmup_steps, c.z_clip)),
@@ -278,6 +281,10 @@ impl Toxicity {
                 None => m,
             };
             self.markout[i] = Some(level);
+            self.markout_all = Some(match self.markout_all {
+                Some(prev) => prev + w * (m - prev),
+                None => m,
+            });
             // z per fill event: the level is piecewise constant between
             // fills, so a per-step variance would collapse (M9 finding).
             self.z_mk_last[i] = self.z_markout[i].push(level);
@@ -328,6 +335,13 @@ impl Toxicity {
         }
     }
 
+    /// v2 gate input (§5.5): EWMA of the own-fill markout at h against the
+    /// mid, ticks per lot, over all matured own fills (both sides). `None`
+    /// before the first fill has matured.
+    pub fn gate_markout(&self) -> Option<f64> {
+        self.markout_all
+    }
+
     /// Threat score in [0, 1] for `side` (Buy = the MM's bid).
     pub fn score(&self, side: Side) -> f64 {
         let x = self.feats.threat(side);
@@ -335,6 +349,45 @@ impl Toxicity {
             ToxModel::Score => (x.iter().sum::<f64>() / N_FEATURES as f64).clamp(0.0, 1.0),
             ToxModel::Logreg => self.logreg.predict(&x),
         }
+    }
+}
+
+/// v2 absolute toxicity gate (§5.5): open while realised adverse selection
+/// per fill exceeds `c ×` the own half-spread (Glosten–Milgrom).
+pub fn gate_open(markout: Option<f64>, c: f64, own_half_spread: f64) -> bool {
+    markout.is_some_and(|g| g < -c * own_half_spread)
+}
+
+/// v2 compliance governor (§5.5): the agent's own running §7.1 presence.
+/// Pulls are allowed only while `present / (measured + latency) ≥ floor`,
+/// counting the orders still in flight as absent (pessimistic).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Governor {
+    pub present: u64,
+    pub measured: u64,
+    latency: u64,
+    floor: f64,
+}
+
+impl Governor {
+    /// `floor = min_presence + margin`.
+    pub fn new(latency: u64, floor: f64) -> Self {
+        Governor {
+            present: 0,
+            measured: 0,
+            latency,
+            floor,
+        }
+    }
+
+    /// One measured step (after warmup, before flatten).
+    pub fn observe(&mut self, present: bool) {
+        self.measured += 1;
+        self.present += u64::from(present);
+    }
+
+    pub fn allows_pulls(&self) -> bool {
+        self.present as f64 >= self.floor * (self.measured + self.latency) as f64
     }
 }
 
@@ -435,6 +488,8 @@ mod tests {
             alpha_grid: vec![0.0],
             kappa_grid: vec![0.0],
             pull_grid: vec![1.0],
+            gate_c: 1.0,
+            governor_margin: 0.1,
         }
     }
 

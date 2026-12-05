@@ -57,6 +57,11 @@ pub struct AgentReport {
     /// of the larger side score.
     pub pulled_pct: f64,
     pub tox_score_mean: f64,
+    /// v2: % of quoting steps with the absolute toxicity gate open.
+    pub gate_pct: f64,
+    /// v2: % of quoting steps with the gate open but pulls blocked by the
+    /// compliance governor.
+    pub governor_pct: f64,
 }
 
 impl Default for AgentReport {
@@ -69,6 +74,8 @@ impl Default for AgentReport {
             a_mean: f64::NAN,
             pulled_pct: f64::NAN,
             tox_score_mean: f64::NAN,
+            gate_pct: f64::NAN,
+            governor_pct: f64::NAN,
         }
     }
 }
@@ -157,6 +164,15 @@ pub fn build_strategy(
             cfg,
             crate::toxicity::ToxModel::Logreg,
         ))),
+        "as_tox_v2" => Ok(Box::new(avellaneda::AvellanedaStoikov::with_toxicity_v2(
+            cfg,
+            crate::toxicity::ToxModel::Score,
+        ))),
+        "as_tox_logreg_v2" => Ok(Box::new(avellaneda::AvellanedaStoikov::with_toxicity_v2(
+            cfg,
+            crate::toxicity::ToxModel::Logreg,
+        ))),
+        "as_widen" => Ok(Box::new(avellaneda::AvellanedaStoikov::widened(cfg))),
         "as" | "as_gamma0" => match cfg.avellaneda.variant {
             crate::config::AsVariant::As if name == "as" => {
                 Ok(Box::new(avellaneda::AvellanedaStoikov::new(cfg)))

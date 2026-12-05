@@ -179,3 +179,19 @@ the diagnosis and the fix (spec §11).
   The `[risk]` threshold and step count are unchanged. New unit tests pin
   the threat direction and the markout sign, and 8/8 planted mutants of the
   layer are caught.
+
+## 11. My governor unit test had wrong arithmetic; a mutant survived (M9 v2)
+
+- **What I generated:** an assertion that 10 present out of 16 steps
+  (counting in-flight latency) falls under the 0.6 floor. It doesn't:
+  10/16 = 0.625. The code was right and the test was wrong, so I corrected
+  the test, not the governor.
+- **Mutation check:** the mutant "agent ignores the governor" survived. No
+  test session ever pushed the frozen-config agent into the governor's
+  range, because the gate rarely opens.
+- **Fix:** I added a stress test (gate forced open, pull threshold 0). In it,
+  v1 drops below 50% presence while v2 holds the floor. The mutant is now
+  caught.
+- **One of my six mutants was a no-op** (`let _ = 0;`), so it counted for
+  nothing. Feature causality is still covered by the v1 mutant "markout uses
+  fill-time mid", which is caught.

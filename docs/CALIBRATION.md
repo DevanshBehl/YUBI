@@ -264,3 +264,6 @@ The pre-declared tunings were re-run on this environment (tuning seeds only):
   M9 (`make run` = naive_tuned, as, as_tox; 1,500 sessions): 7.0 s on 12
   threads, 26.6 s on 2 vCPUs; `make bench-full` (6 strategies × 2 fee cases,
   6,000 sessions): 58.8 s on 12 threads.
+  M9 v2 (`make run` unchanged in size; default agent `as_tox`): 6.5 s on 12
+  threads, 26.0 s on 2 vCPUs; `make bench-full` (9 strategies × 2 fee
+  cases, 9,000 sessions): 64.6 s.

@@ -360,6 +360,7 @@ fn metrics() -> Vec<Metric> {
         ("clamp %", 1, |r| r.agent.clamp_pct),
         ("pulled %", 1, |r| r.agent.pulled_pct),
         ("tox score", 2, |r| r.agent.tox_score_mean),
+        ("gate open %", 1, |r| r.agent.gate_pct),
     ]
 }
 

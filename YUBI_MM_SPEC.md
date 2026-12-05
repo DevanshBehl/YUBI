@@ -304,6 +304,37 @@ The objective is the same lexicographic one as the baselines (§8): most tuning 
 - the presence cost (`pulled_pct`: % of quoting steps with a side pulled);
 - the held-out regime separately.
 
+#### v2: one pre-declared round *(M9 review; written before any v2 run)*
+
+**Diagnosis of v1.** The z-scores are relative to each feature's own recent history, so the layer fires as often in calm flow as in toxic flow (pulled 27% of steps in calm, 34% in toxic). That explains three results:
+- the calm loss against `as` (−270, t −10.4);
+- the 25–29 pp presence cost;
+- the volatile FAIL (93% of runs met).
+
+**v2 changes.** There is no re-tuning: α = 2, κ = 0.5, `pull_threshold` = 0.8 and γ = 3e-4 stay frozen. Each change below has one fixed constant, and none was searched.
+
+1. **Absolute toxicity gate.**
+   - `g` = EWMA of the own-fill markout at h = 10, against the mid, in ticks per lot. It runs over all matured own fills, both sides, with per-fill weight `markout_fill_weight` (0.2).
+   - The layer's actions (widen, lean, size, pull) apply only while `g < −c × h_own`, where `h_own` is the current own half-spread: half of this step's plain A–S quote, after rounding and the obligation clamp.
+   - `c = 1`, fixed (`toxicity.gate_c`). Glosten–Milgrom rationale: the layer acts only when realised adverse selection per fill exceeds the spread the MM earns per fill.
+   - With the gate shut, or before any fill has matured, the agent quotes **plain A–S**.
+2. **Compliance governor.**
+   - The agent tracks its own running §7.1 presence from its view: measured steps are those with `can_quote` and not flatten, and a step is present by the same test the simulator uses (`metrics::two_sided_quote` with the spread and comparable-size rules).
+   - Pulls are allowed only while `present / (measured + mm_latency) ≥ min_presence + 0.10` (60%). Counting the in-flight latency steps as absent makes the test pessimistic.
+   - When pulls are not allowed, an active pull ends at once (the side re-enters), and the threatened side only widens.
+   - `toxicity.governor_margin` = 0.10, fixed. Applies to `as_tox_v2` and `as_tox_logreg_v2`.
+   - Guarantee, property-tested: if every step without a pull in effect is present, running presence never falls below `min_presence` (50%) because of pulls.
+3. **Control `as_widen`:** A–S with both model quotes widened by a fixed 1 tick per side (`avellaneda.widen_ticks` = 1), then rounded and clamped like A–S. It separates `as_tox_logreg`'s prediction from plain widening.
+
+**Names:** v1 stays as `as_tox` and `as_tox_logreg`, with its results kept in the docs. v2 is `as_tox_v2` and `as_tox_logreg_v2`.
+
+**Report:** v1 against v2 for both, plus `as_widen`, on all regimes including held-out (eval seeds, paired against `as` and against `naive_tuned`), with Δadverse, presence and pulled %.
+
+**Outcome (after the run; nothing changed):**
+- The gate opens on 0.1–6.5% of quoting steps, so v2 ≈ A–S. Every regime meets the obligation at 100% of runs, and v1's toxic and volatile gains are gone.
+- The governor blocked pulls on ≤ 0.04% of steps.
+- Full table: README, "Toxicity layer v2".
+
 ---
 
 ## 6. Ledger (`ledger.rs`, integer-only)

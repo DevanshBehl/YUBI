@@ -63,6 +63,7 @@ variant = "as"                   # "as" (finite horizon) | "glft" (infinite hori
 gamma = 0.0003                   # risk aversion, 1/(tick·lot): global, frozen from `tune-as`
 gamma_grid = [0.00001, 0.0001, 0.0003, 0.001, 0.003, 0.01]   # `tune-as` grid, tuning seeds only; 1e-5 added by the pre-declared extension rule (M7 review)
 obligation_clamp = true          # clamp total spread to obligation.max_spread_ticks, centred on r
+widen_ticks = 1.0                # as_widen control: fixed extra ticks per side (M9 review)
 
 [estimators]
 sigma_prior = 1.5                # ticks/√s
@@ -100,15 +101,20 @@ logreg_l2 = 0.0001               # as_tox_logreg L2 (fixed, not tuned)
 alpha_grid = [0.0, 1.0, 2.0]
 kappa_grid = [0.0, 0.5, 1.0]
 pull_grid = [0.6, 0.8, 1.0]
+# v2 (spec §5.5, M9 review; fixed constants, not tuned)
+gate_c = 1.0                     # act only while own-markout EWMA < -gate_c × own half-spread
+governor_margin = 0.10           # pulls only while running presence >= min_presence + this
 
 [bench]
 n_tune = 50                      # tuning seeds 0..50
 eval_seed_start = 1000           # held-out eval seeds 1000..1000+n_eval
 n_eval = 100                     # 100 eval seeds per regime
 strategies = ["naive_tuned", "as", "as_tox"]   # `make run` (M8 review)
-full_strategies = ["naive", "as_gamma0", "as_tox_logreg"]   # added by `make bench-full`
+full_strategies = ["naive", "as_gamma0", "as_widen", "as_tox_logreg", "as_tox_v2", "as_tox_logreg_v2"]   # added by `make bench-full`
 baseline = "naive_tuned"         # paired comparisons are against this ...
-also_paired_vs = ["as"]          # ... and against these ("does toxicity add value over A–S?")
+also_paired_vs = ["as"]
+default_agent = "as_tox"         # `yubi-mm select` (SUBMISSION.md rule, tuning seeds): mean ΔPnL@V +752
+select_candidates = ["naive_tuned", "naive", "as", "as_gamma0", "as_widen", "as_tox", "as_tox_logreg", "as_tox_v2", "as_tox_logreg_v2"]          # ... and against these ("does toxicity add value over A–S?")
 regimes = ["calm", "trending", "volatile", "toxic", "heldout_flash"]
 threads = 0                      # 0 = available_parallelism
 

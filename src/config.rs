@@ -267,6 +267,8 @@ pub struct AvellanedaConfig {
     /// Clamp the total quoted spread to `obligation.max_spread_ticks`,
     /// centred on the reservation price (§7.1 compliance; M6 review).
     pub obligation_clamp: bool,
+    /// `as_widen` control (M9 review): fixed extra ticks per side.
+    pub widen_ticks: f64,
 }
 
 /// Online estimators (§5.3).
@@ -334,6 +336,12 @@ pub struct ToxicityConfig {
     pub alpha_grid: Vec<f64>,
     pub kappa_grid: Vec<f64>,
     pub pull_grid: Vec<f64>,
+    /// v2 absolute gate: act only while the own-markout EWMA < −gate_c × own
+    /// half-spread (fixed, not tuned).
+    pub gate_c: f64,
+    /// v2 governor: pulls only while running presence ≥ min_presence +
+    /// governor_margin (fixed, not tuned).
+    pub governor_margin: f64,
 }
 
 /// Benchmark harness (§8).
@@ -353,6 +361,11 @@ pub struct BenchConfig {
     /// Further paired comparisons, each against this strategy (M8 review:
     /// "does toxicity add value over A–S?").
     pub also_paired_vs: Vec<String>,
+    /// The submitted agent (SUBMISSION.md selection rule, `yubi-mm select`):
+    /// the `run` default, and always in `make run`'s strategies.
+    pub default_agent: String,
+    /// Candidates for `yubi-mm select`.
+    pub select_candidates: Vec<String>,
     /// Regime names, resolved to `configs/regimes/<name>.toml`.
     pub regimes: Vec<String>,
     /// Worker threads; 0 = `available_parallelism`.
@@ -377,6 +390,9 @@ pub const STRATEGIES: &[&str] = &[
     "as_gamma0",
     "as_tox",
     "as_tox_logreg",
+    "as_widen",
+    "as_tox_v2",
+    "as_tox_logreg_v2",
 ];
 
 // ---------------------------------------------------------------------------
@@ -756,6 +772,21 @@ impl BaseConfig {
             }
         }
         p.nonneg("toxicity.alpha", t.alpha);
+        p.nonneg("toxicity.gate_c", t.gate_c);
+        p.unit("toxicity.governor_margin", t.governor_margin);
+        p.req(
+            self.obligation.min_presence + t.governor_margin <= 1.0,
+            "obligation.min_presence + toxicity.governor_margin must be <= 1",
+        );
+        p.nonneg("avellaneda.widen_ticks", self.avellaneda.widen_ticks);
+        p.req(
+            self.bench.strategies.contains(&self.bench.default_agent),
+            "bench.default_agent must be in bench.strategies (it goes into make run)",
+        );
+        p.req(
+            self.bench.select_candidates.contains(&self.bench.baseline),
+            "bench.select_candidates must include bench.baseline",
+        );
         p.unit("toxicity.beta", t.beta);
         p.nonneg("toxicity.kappa", t.kappa);
         p.unit("toxicity.pull_threshold", t.pull_threshold);
@@ -777,6 +808,8 @@ impl BaseConfig {
             .iter()
             .chain(&b.full_strategies)
             .chain(&b.also_paired_vs)
+            .chain(&b.select_candidates)
+            .chain(std::iter::once(&b.default_agent))
         {
             p.req(
                 STRATEGIES.contains(&s.as_str()),

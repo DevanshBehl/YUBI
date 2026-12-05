@@ -6,7 +6,11 @@
 //! * pulls never break the obligation accounting: presence recomputed from
 //!   the MM's own resting orders on every measured step equals the reported
 //!   `presence_pct` exactly, in sessions where the layer does pull;
-//! * the RTS 8 comparable-size rule holds for every size the layer asks for.
+//! * the RTS 8 comparable-size rule holds for every size the layer asks for;
+//! * v2 (M9 review): the gate input and the governor are causal (same
+//!   replay test), the governor counts presence exactly as `metrics` does,
+//!   and it guarantees running presence never drops below `min_presence`
+//!   because of pulls (property test on the latency model).
 
 use proptest::prelude::*;
 use std::cell::RefCell;
@@ -14,11 +18,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use yubi_mm::agent::avellaneda::AvellanedaStoikov;
 use yubi_mm::agent::{Action, Agent, BookLevel, MarketView, PublicTrade};
+use yubi_mm::config::BaseConfig;
 use yubi_mm::config::{regime_path, RunConfig};
 use yubi_mm::engine::{AccountId, Event, FillId, MarketStatus, OrderId, Side};
 use yubi_mm::metrics::{two_sided_quote, RunId};
 use yubi_mm::sim::Simulation;
-use yubi_mm::toxicity::{tox_sizes, ToxModel, Toxicity};
+use yubi_mm::toxicity::{gate_open, tox_sizes, Governor, ToxModel, Toxicity};
 
 fn load(regime: &str) -> RunConfig {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("configs");
@@ -133,6 +138,7 @@ proptest! {
                     tox.score(Side::Buy),
                     tox.score(Side::Sell),
                     tox.logreg().w,
+                    tox.gate_markout(),
                 ));
             }
             out
@@ -159,6 +165,48 @@ proptest! {
         // A more threatened side never gets more size than the other.
         if s0 > s1 { prop_assert!(s[0] <= s[1], "{s:?}"); }
         if s1 > s0 { prop_assert!(s[1] <= s[0], "{s:?}"); }
+    }
+
+    /// The governor's guarantee (spec §5.5 v2). Model: a pull decided at
+    /// step t is in effect (the step is absent) at t + latency; every other
+    /// step is present. Whatever pulls the layer wants, running presence
+    /// never drops below `min_presence`.
+    #[test]
+    fn governor_keeps_presence_above_the_floor(
+        wants in proptest::collection::vec(any::<bool>(), 1..3000),
+        latency in 1u64..6,
+        min_presence in 0.2f64..0.8,
+        margin in 0.0f64..0.2,
+    ) {
+        let mut g = Governor::new(latency, min_presence + margin);
+        let mut decided: std::collections::VecDeque<bool> =
+            std::iter::repeat_n(false, latency as usize).collect();
+        let mut pulls = 0;
+        for &want in &wants {
+            let absent = decided.pop_front().unwrap();
+            g.observe(!absent);
+            prop_assert!(
+                g.present as f64 >= min_presence * g.measured as f64 - 1e-9,
+                "{} / {}", g.present, g.measured
+            );
+            let pull = want && g.allows_pulls();
+            pulls += usize::from(pull);
+            decided.push_back(pull);
+        }
+        // Not vacuous: pulls happen when the layer wants them often enough.
+        if wants.len() > 200 && wants.iter().filter(|w| **w).count() > wants.len() / 2 {
+            prop_assert!(pulls > 0);
+        }
+    }
+
+    #[test]
+    fn gate_opens_only_beyond_the_half_spread(
+        g in proptest::option::of(-20.0f64..20.0),
+        c in 0.0f64..3.0,
+        h in 0.5f64..4.0,
+    ) {
+        prop_assert_eq!(gate_open(g, c, h), g.is_some_and(|g| g < -c * h));
+        prop_assert!(!gate_open(None, c, h));
     }
 }
 
@@ -189,16 +237,42 @@ impl Agent for Recorder {
     }
 }
 
+/// v1 or v2 toxicity agent.
+#[derive(Debug, Clone, Copy)]
+struct Variant(ToxModel, bool);
+
+impl From<ToxModel> for Variant {
+    fn from(m: ToxModel) -> Self {
+        Variant(m, false)
+    }
+}
+
+impl Variant {
+    const ALL: [Variant; 4] = [
+        Variant(ToxModel::Score, false),
+        Variant(ToxModel::Logreg, false),
+        Variant(ToxModel::Score, true),
+        Variant(ToxModel::Logreg, true),
+    ];
+    fn build(self, cfg: &BaseConfig) -> AvellanedaStoikov {
+        if self.1 {
+            AvellanedaStoikov::with_toxicity_v2(cfg, self.0)
+        } else {
+            AvellanedaStoikov::with_toxicity(cfg, self.0)
+        }
+    }
+}
+
 fn recorded(
     regime: &str,
-    model: ToxModel,
+    model: impl Into<Variant>,
     seed: u64,
 ) -> (RunConfig, yubi_mm::metrics::RunResult, Log) {
     let cfg = load(regime);
     let log: Log = Rc::new(RefCell::new(Vec::new()));
     let fees = yubi_mm::bench::fee_schedules(&cfg.base).unwrap()[0].1;
     let agent = Recorder {
-        inner: AvellanedaStoikov::with_toxicity(&cfg.base, model),
+        inner: model.into().build(&cfg.base),
         log: log.clone(),
     };
     let r = Simulation::with_agent(&cfg, Box::new(agent), seed, fees)
@@ -215,13 +289,13 @@ fn recorded(
 
 #[test]
 fn agent_is_causal_end_to_end() {
-    for model in [ToxModel::Score, ToxModel::Logreg] {
+    for model in Variant::ALL {
         let (cfg, r, log) = recorded("toxic", model, 4);
         assert!(r.fills > 50);
         let log = log.borrow();
         let t = log.len() * 3 / 5;
         let replay = |perturb: bool| {
-            let mut a = AvellanedaStoikov::with_toxicity(&cfg.base, model);
+            let mut a = model.build(&cfg.base);
             let mut out = Vec::new();
             for (i, (v, ev, _)) in log.iter().enumerate() {
                 let (mut v, mut ev) = (v.clone(), ev.clone());
@@ -236,12 +310,12 @@ fn agent_is_causal_end_to_end() {
                     ev.clear();
                 }
                 let acts = a.on_step(&v, &ev);
-                out.push((acts, a.toxicity_state(), a.toxicity()));
+                out.push((acts, a.toxicity_state(), a.toxicity(), a.v2_state()));
             }
             out
         };
         let (truth, pert) = (replay(false), replay(true));
-        for (i, ((acts, _, _), (_, _, live))) in truth.iter().zip(log.iter()).enumerate() {
+        for (i, ((acts, ..), (_, _, live))) in truth.iter().zip(log.iter()).enumerate() {
             assert_eq!(
                 acts, live,
                 "{model:?} step {i}: replay differs from the live run"
@@ -260,7 +334,9 @@ fn agent_is_causal_end_to_end() {
 fn pulls_never_break_the_obligation_accounting() {
     let mut pulled_somewhere = false;
     for (regime, seed) in [("toxic", 1), ("volatile", 2), ("calm", 3)] {
-        for model in [ToxModel::Score, ToxModel::Logreg] {
+        for model in Variant::ALL {
+            let cfg0 = load(regime);
+            let mut probe = model.build(&cfg0.base);
             let (cfg, r, log) = recorded(regime, model, seed);
             let ob = &cfg.base.obligation;
             let log = log.borrow();
@@ -278,6 +354,14 @@ fn pulls_never_break_the_obligation_accounting() {
                 }
             }
             let recomputed = 100.0 * present as f64 / measured as f64;
+            // v2: the governor's own count is exactly the simulator's.
+            if model.1 {
+                for (v, ev, _) in log.iter() {
+                    probe.on_step(v, ev);
+                }
+                let (gp, gm, _) = probe.v2_state().unwrap();
+                assert_eq!((gp, gm), (present, measured), "{regime}/{model:?}");
+            }
             assert!(
                 (recomputed - r.presence_pct).abs() < 1e-9,
                 "{regime}/{model:?}: recomputed {recomputed} vs reported {}",
@@ -307,7 +391,7 @@ fn pulls_never_break_the_obligation_accounting() {
 fn every_requested_size_pair_is_comparable() {
     // Within one step, the sizes the layer requests for the two sides keep
     // the RTS 8 rule (it can only shrink the threatened side so far).
-    let (cfg, _, log) = recorded("toxic", ToxModel::Score, 6);
+    let (cfg, _, log) = recorded("toxic", Variant(ToxModel::Score, false), 6);
     let ratio = cfg.base.obligation.min_size_ratio;
     let mut both = 0;
     for (_, _, acts) in log.borrow().iter() {
@@ -323,4 +407,56 @@ fn every_requested_size_pair_is_comparable() {
         }
     }
     assert!(both > 0);
+}
+
+#[test]
+fn v2_gate_stays_shut_without_matured_fills_and_governor_blocks_low_presence() {
+    // Before any own fill matures the gate is shut: v2 quotes exactly like
+    // plain A–S on the same views.
+    let (cfg, _, log) = recorded("calm", Variant(ToxModel::Score, true), 5);
+    let mut plain = AvellanedaStoikov::new(&cfg.base);
+    let mut v2 = AvellanedaStoikov::with_toxicity_v2(&cfg.base, ToxModel::Score);
+    for (v, ev, _) in log.borrow().iter() {
+        let (a, b) = (plain.on_step(v, ev), v2.on_step(v, ev));
+        let any_fill = ev.iter().any(|e| matches!(e, Event::Fill { .. }));
+        if any_fill {
+            break;
+        }
+        assert_eq!(a, b, "step {}", v.step);
+    }
+    // The governor: below the floor (counting in-flight steps), no pulls.
+    let mut g = Governor::new(2, 0.6);
+    for _ in 0..10 {
+        g.observe(true);
+    }
+    assert!(g.allows_pulls()); // 10 / 12 ≥ 0.6
+    for _ in 0..4 {
+        g.observe(false);
+    }
+    assert!(g.allows_pulls()); // 10 / 16 = 0.625 ≥ 0.6
+    g.observe(false);
+    assert!(!g.allows_pulls()); // 10 / 17 < 0.6
+}
+
+#[test]
+fn governor_holds_presence_under_maximal_pull_pressure() {
+    // Stress (not the frozen config): gate forced open as soon as the own
+    // markout is negative (c = 0), and the layer wants to pull every side on
+    // every step (threshold 0). v1 collapses; v2's governor holds presence.
+    for (regime, seed) in [("toxic", 2), ("calm", 7)] {
+        let mut cfg = load(regime);
+        cfg.base.toxicity.gate_c = 0.0;
+        cfg.base.toxicity.pull_threshold = 0.0;
+        let run = |name: &str| yubi_mm::bench::run_one(&cfg, name, seed).unwrap();
+        let (v1, v2) = (run("as_tox"), run("as_tox_v2"));
+        let floor = 100.0 * cfg.base.obligation.min_presence;
+        assert!(v1.presence_pct < floor, "{regime}: v1 {}", v1.presence_pct);
+        assert!(
+            v2.agent.governor_pct > 1.0,
+            "{regime}: governor never bound"
+        );
+        assert!(v2.agent.pulled_pct > 5.0, "{regime}: no pulls");
+        assert!(v2.presence_pct >= floor, "{regime}: v2 {}", v2.presence_pct);
+        assert!(v2.obligation_met, "{regime}");
+    }
 }
