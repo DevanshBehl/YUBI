@@ -1,6 +1,112 @@
 # yubi-mm: adversarial market-making agent
 
-Work in progress. Build spec: `YUBI_MM_SPEC.md`. Full README after milestone 10.
+[![ci](https://github.com/DevanshBehl/yubi-challenge-devansh-behl/actions/workflows/ci.yml/badge.svg)](https://github.com/DevanshBehl/yubi-challenge-devansh-behl/actions/workflows/ci.yml)
+
+A deterministic limit-order-book simulator with adversarial traders (informed
+traders, a fee-aware sniper, momentum traders, a held-out flash crash) and a
+market-making agent: Avellaneda–Stoikov plus a toxicity layer and a
+compliance governor (`as_tox_gov`), benchmarked against a tuned naive quoter
+on held-out seeds and a held-out regime. Build spec: `YUBI_MM_SPEC.md`.
+Write-up: `SUBMISSION.md`.
+
+**One command:** `make run` builds the image from scratch and runs the
+default bench in **49 s cold on a fresh GitHub Actions runner** (ubuntu-latest,
+image pulls included; the job gates at 180 s). See [Build timing](#build-timing).
+
+![Paired ΔPnL@V vs naive_tuned](docs/img/results.svg)
+
+![Anatomy of a jump](docs/img/jump.svg)
+
+The jump is chosen by a rule declared in the spec before the chart existed
+(eval seed 1000, toxic regime, first ≥ 5σ jump after warmup). `naive_tuned`
+keeps buying into the fall (+38 → +49 lots, −511 over the window);
+`as_tox_gov` pulls its bid, sells into the drop and ends flat (+6). `make run`
+also writes `out/report.html` (self-contained, no scripts): these charts,
+whole-session PnL and inventory paths, markout curves, the paired tables
+with the held-out section and the obligation table.
+
+### Competing market makers (late robustness check)
+
+Added in the final round, after the agent was selected, and run only in
+`make bench-full`. `as_tox_gov` shares the market with `naive_tuned` and `as`
+(each with its own risk gate and kill switch). Eval seeds, paired against
+its own single-MM run (`docs/RESULTS_COMPETITION.md`):
+
+| regime | ΔPnL@V vs single-MM (t) | share of MM volume | obligation met | markout@10 vs V, single → competing |
+|---|---|---|---|---|
+| calm | −101 (−4.9) | 38% | 100% | +0.64 → +0.56 |
+| trending | −373 (−5.5) | 39% | 100% | +0.44 → +0.26 |
+| volatile | +46 (+0.3) | 33% | 100% | +0.52 → +0.50 |
+| toxic | −604 (−10.4) | 34% | 100% | −0.42 → −1.22 |
+| **heldout_flash** | −109 (−3.0) | 36% | 100% | +0.55 → +0.41 |
+
+- **Compliance survives competition:** every run still meets the
+  obligation.
+- **PnL does not:** it falls in four of five regimes. In toxic, the
+  competitors absorb the uninformed flow at the touch while informed flow
+  still reaches everyone, and `as_tox_gov`'s markout worsens threefold.
+- The agent was designed and tuned as the only MM in the book. This is a
+  limitation, not a tuned result.
+
+## Running this agent on an external exchange
+
+The [`Agent`](src/agent/mod.rs) trait is the only boundary between the
+strategy and the market:
+
+```rust
+pub trait Agent {
+    fn on_step(&mut self, view: &MarketView, own_events: &[Event]) -> Vec<Action>;
+    fn toxicity(&self) -> Option<f64>;   // read by the kill switch
+}
+```
+
+Nothing in `as_tox_gov` touches the engine, the ledger, the fundamental V or
+the simulator. An adapter for a real venue builds a `MarketView` and an
+event list from the venue's feeds, and turns `Action`s into orders.
+
+**`MarketView` from venue data:**
+
+| field | source on a real venue |
+|---|---|
+| `bids`, `asks` (top `book_depth` levels) | L2 market-data feed |
+| `trades` (price, qty, aggressor side) | public trade feed, aggressor flag |
+| `mark_mid_x2`, `last_trade` | derived from the two above |
+| `own_orders`, `inventory` | the adapter's order and position state, reconciled with the venue |
+| `maker/taker_fee_tenth_bps` | the venue's fee schedule |
+| `status`, `can_quote`, `flatten`, `kill_switch` | the session calendar and the adapter's own risk layer |
+
+**`Action` → venue orders:**
+
+| action | venue order |
+|---|---|
+| `Place` | post-only limit order (GTC) |
+| `Cancel` | cancel by order id |
+| `Replace` | cancel/replace (amend); on venues without it, a cancel then a new order |
+| `ReduceQty` | amend down, keeping queue priority |
+
+**`own_events`:** the venue's execution reports for the agent's own orders,
+mapped to `Fill` / `Accepted` / `Cancelled` / `Rejected`. Fills must be
+reported back: the toxicity markout and the inventory both depend on them.
+
+**Must come from config** (`configs/base.toml`; none is hard-coded):
+- tick size and lot size (prices and quantities are integer ticks and lots);
+- the fee schedule;
+- the session (open, close, flatten window, warmup);
+- order latency `sim.mm_latency`, which sets the A–S horizon timing and the
+  governor's in-flight allowance;
+- the obligation (spread, size, presence);
+- the risk limits.
+
+**Assumptions an adapter must honour, or re-validate the agent:**
+- The venue supports **post-only** orders and **cancel/replace**.
+- **Own fills come back** before the next decision.
+- Decisions are made on a **fixed step** (`dt` = 0.1 s here). The agent's
+  half-lives are in seconds and converted with `dt`.
+- The governor counts presence from `own_orders`, so that state must be
+  exact.
+- The mid comes from the visible book. The agent never needs V; markouts
+  are measured against the mid.
+
 
 ## Run
 
@@ -12,15 +118,20 @@ make validate   # load and validate every config
 cargo run --release -- tune-naive   # naive half-spread grid search (tuning seeds)
 cargo run --release -- tune-as      # A–S global gamma search (tuning seeds)
 cargo run --release -- tune-tox     # as_tox (alpha, kappa, pull_threshold) grid (tuning seeds)
-cargo run --release -- select       # SUBMISSION.md final-agent rule (tuning seeds)
-make bench-full                     # + fee cases -> out-full/, docs/RESULTS_FEES.md
+cargo run --release -- select       # final-agent rule, docs/DISCLOSURES.md (tuning seeds)
+make bench-full                     # + all strategies, fee cases, competing MMs
+                                    #   -> out-full/, docs/RESULTS_FEES.md, docs/RESULTS_COMPETITION.md
+make replay-check                   # record one session, rebuild the engine from it, compare events
 cargo run --release -- calibrate    # environment statistics, docs/CALIBRATION.md
 ```
 
-`make run` writes `out/results.csv` (one row per run), `out/summary.md`
-(mean ± 95% CI per metric, paired comparisons against `naive_tuned`, base
-fees, held-out regime separately) and `out/latency.csv` (decision latency;
-wall-clock, so not part of the deterministic output).
+`make run` writes:
+- `out/results.csv`: one row per run;
+- `out/summary.md`: mean ± 95% CI per metric, paired comparisons against
+  `naive_tuned` and `as`, base fees, held-out regime separately;
+- `out/report.html` and `out/img/*.svg`: the charts;
+- `out/latency.{csv,md}`: decision latency. It is wall-clock time, so it is
+  not part of the deterministic output.
 
 ### Obligation (§7.1)
 
@@ -270,7 +381,7 @@ Read honestly:
 
 ### Submitted agent
 
-The rule was declared in SUBMISSION.md before any v2 run (tuning seeds,
+The rule was declared (now in docs/DISCLOSURES.md) before any v2 run (tuning seeds,
 obligation met in all tuning regimes, then the highest mean paired ΔPnL@V
 vs `naive_tuned`). It selected **`as_tox` (v1)**: mean +752 on tuning seeds,
 ahead of `as_tox_logreg` +510, `as_tox_logreg_v2` +156, `as` +124 and
@@ -291,7 +402,7 @@ sample. The rule was not changed after seeing this.
 ### Amended selection and the submitted agent `as_tox_gov` (post-eval, disclosed)
 
 **After** seeing the eval failure above, I made two changes. Both are
-documented in SUBMISSION.md:
+documented in docs/DISCLOSURES.md:
 1. **New ablation, `as_tox_gov`:** v1 `as_tox` (no gate) plus the v2
    compliance governor. α, κ, pull_threshold and γ stay frozen.
 2. **Stricter selection rule.** A strategy is eligible if:
@@ -355,19 +466,32 @@ replay OK: 30992 commands -> 36606 events, fnv1a64=0ae76baefd4e899d (identical t
   The 2-vCPU figures are in `docs/LATENCY.md`: the median decision takes
   0.04–0.33 µs, and median p99 is at most 0.58 µs.
 
-## Build timing (re-measured at the M2 review)
+## Build timing
 
-"Cold" means both pinned base images removed (`docker rmi` by image id) and
-`docker builder prune -af`. The runtime stage is pinned to the exact
-`debian:trixie-slim` the rust builder image was built FROM. Both have the same
-single rootfs layer (`sha256:41d65051…`), so after the builder pull the runtime
-pull fetches only a manifest and config.
+**Primary figure: CI** (`.github/workflows/ci.yml`, GitHub Actions,
+ubuntu-latest, fresh runner, verified cold: the log shows the base-image
+layers downloading). Measured on the M10 commit:
 
-**CI (`.github/workflows/ci.yml`, ubuntu-latest, fresh runner):** the last step
-times a cold `make run` and fails above 180 s. *Pending: no CI run yet (the repo
-has no remote); record the job-summary number here after the first push.*
+| Step | Time |
+|---|---|
+| **cold `make run`** (pull pinned images + build from scratch + default bench) | **49 s** (gate: ≤ 180 s, passed) |
+| `cargo test --locked` | 2 min 17 s |
+| whole CI job (lint, test, cold `make run`) | 3 min 26 s |
 
-**Local, M1 Mac, Docker 29.2 (12-CPU VM), link ≈ 0.5 MB/s, 2026-12-04:**
+The final round adds `out/report.html` to `make run`: two traced sessions
+and the page, about 1 s locally. The CI figure is for M10 and will be
+re-measured by the job on the final commit.
+
+The pinned images are `rust:1.98.0-slim-trixie@sha256:17d1ba89…` and
+`debian:trixie-20260824-slim@sha256:d7e12182…`, which is the exact
+Debian base of the rust image and shares its single rootfs layer.
+
+<details><summary>Footnote: local measurements on a ≈ 0.5 MB/s link (M1 Mac, Docker 29.2, 12-CPU VM)</summary>
+
+"Cold" here means both pinned images removed and `docker builder prune -af`.
+On this link the rust image pull alone (330–427 s) exceeds the 3-minute
+budget. Everything after the pull fits easily: on 2 vCPUs, crates fetch 14 s,
+compile 8–9 s and bench 24.6 s, about 50 s in total.
 
 | Step | Time |
 |---|---|
@@ -390,12 +514,10 @@ has no remote); record the job-summary number here after the first push.*
 | **M10 budget on 2 vCPUs, images present** | ≈ 14 + 9 + 2 (image export) + 25 ≈ **50 s of the 150 s budget** |
 | **Fully cold `make run` (pull + build + run)** | **≈ 360–375 s** |
 
-On this link the rust pull alone exceeds the 3-minute budget. At M10,
-build + run on 2 vCPUs uses about 50 s of the 150 s budget. The session
-sizing was not changed for the headroom: the bench is the thing being
-measured, and resizing would change every reported number. The rust pull has varied between 330 s and 427 s across
-runs, depending on the link.
+</details>
 
+**Final: 131 tests** (`cargo test --locked`), adding `competition.rs` and
+`report.rs`; CI runs them in 2 min 17 s (M10 commit). History:
 `cargo test --locked`: 75 tests, about 13 s warm (the dev profile uses
 `opt-level = 1`; unoptimised, the 5,000-step sessions made it about 70 s),
 plus 15 s to compile from an empty target directory. M6: 75 tests in about

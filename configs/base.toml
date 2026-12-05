@@ -113,14 +113,15 @@ strategies = ["naive_tuned", "as", "as_tox_gov"]   # `make run`: baseline, A–S
 full_strategies = ["naive", "as_gamma0", "as_widen", "as_tox", "as_tox_logreg", "as_tox_v2", "as_tox_logreg_v2"]   # added by `make bench-full`
 baseline = "naive_tuned"         # paired comparisons are against this ...
 also_paired_vs = ["as"]          # ... and against these ("does toxicity add value over A–S?")
-default_agent = "as_tox_gov"     # `yubi-mm select`, amended rule (SUBMISSION.md): mean ΔPnL@V +665 on tuning seeds
+default_agent = "as_tox_gov"     # `yubi-mm select`, amended rule (docs/DISCLOSURES.md): mean ΔPnL@V +665 on tuning seeds
 select_candidates = ["naive_tuned", "naive", "as", "as_gamma0", "as_widen", "as_tox", "as_tox_logreg", "as_tox_v2", "as_tox_logreg_v2", "as_tox_gov"]
-# Amended rule (SUBMISSION.md, post-eval): >= 99% met in every tuning regime, or
+# Amended rule (docs/DISCLOSURES.md, post-eval): >= 99% met in every tuning regime, or
 # governor + spread/size failures <= 10% of steps in >= 99% of runs.
 select_min_met = 0.99
 select_rule_fail_pct = 10.0
 governed = ["as_tox_v2", "as_tox_logreg_v2", "as_tox_gov"]
 select_fallback = "as"
+competitors = ["naive_tuned", "as"]   # bench-full only: default_agent competing with these in one market
 regimes = ["calm", "trending", "volatile", "toxic", "heldout_flash"]
 threads = 0                      # 0 = available_parallelism
 

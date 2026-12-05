@@ -55,6 +55,8 @@ pub mod stream {
     pub const INFORMED: u64 = 12;
     pub const MOMENTUM: u64 = 13;
     pub const SNIPER: u64 = 14;
+    /// Competing market makers (`Simulation::add_competitor`; no RNG stream).
+    pub const COMPETITOR: u64 = 15;
     /// Traders added with `Simulation::add_trader` (no RNG stream).
     pub const EXTERNAL: u64 = 99;
 
@@ -309,6 +311,27 @@ pub struct SessionOutput {
     /// The command stream and event digest, if recording was on (§9).
     pub recording: Option<crate::replay::Recording>,
     pub v_path_len: usize,
+    /// Per-step trace of the primary MM, if tracing was on (`report.html`).
+    pub trace: Option<Vec<TraceStep>>,
+    /// Lots traded by each competing MM (`add_competitor` order).
+    pub competitor_qty: Vec<u64>,
+}
+
+/// One step of the primary MM's trace (`Simulation::trace`), sampled after
+/// deliveries, before decisions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceStep {
+    pub step: u64,
+    pub v: f64,
+    pub mark_mid: f64,
+    /// Best own resting bid / ask.
+    pub bid: Option<Price>,
+    pub ask: Option<Price>,
+    pub inventory: i64,
+    /// Cash + inventory·V (ticks·lots).
+    pub pnl_v: f64,
+    /// Own fills this step: `(bought, price, qty)`.
+    pub fills: Vec<(bool, Price, u64)>,
 }
 
 pub struct Simulation<'a> {
@@ -331,6 +354,11 @@ pub struct Simulation<'a> {
     /// `V` this step (for the taker-edge statistics).
     cur_v: f64,
     recording: Option<crate::replay::Recording>,
+    trace: Option<Vec<TraceStep>>,
+    /// Fills of the primary MM in the current step (for the trace).
+    step_fills: Vec<(bool, Price, u64)>,
+    /// Competing MMs: participant index, own risk gate, lots traded.
+    competitors: Vec<(usize, RiskGate, u64)>,
 }
 
 impl<'a> Simulation<'a> {
@@ -367,7 +395,40 @@ impl<'a> Simulation<'a> {
             active: false,
             cur_v: 0.0,
             recording: None,
+            trace: None,
+            step_fills: Vec::new(),
+            competitors: Vec::new(),
         })
+    }
+
+    /// Record a per-step trace of the primary MM (`report.html`).
+    pub fn trace(mut self) -> Self {
+        self.trace = Some(Vec::new());
+        self
+    }
+
+    /// Add a competing market maker (robustness check, bench-full only). It
+    /// is a full MM: same latency and warmup as the primary, its own risk
+    /// gate and kill switch from the same `[risk]` config, and it sees the
+    /// same `MarketView` shape. Its results are not tracked except for its
+    /// traded volume. Adding participants changes the shuffle permutation,
+    /// so the run is not step-identical to the single-MM run of the seed (V
+    /// and every trader's own RNG stream are).
+    pub fn add_competitor(&mut self, agent: Box<dyn Agent>) {
+        let n = self.participants.len();
+        self.participants.push(Participant {
+            who: Who::Mm(agent),
+            kind: stream::COMPETITOR,
+            account: account_of(n),
+            latency: self.cfg.base.sim.mm_latency,
+            inbox: Vec::new(),
+        });
+        self.competitors
+            .push((n, RiskGate::new(&self.cfg.base.risk), 0));
+    }
+
+    fn competitor(&self, i: usize) -> Option<usize> {
+        self.competitors.iter().position(|c| c.0 == i)
     }
 
     /// Record every engine command and digest every event (`run --record`,
@@ -431,6 +492,15 @@ impl<'a> Simulation<'a> {
                     if mm_in {
                         let mm_bought = (taker_account == mm) == (taker_side == Side::Buy);
                         self.tracker.fill(step, mm_bought, price, qty);
+                        if self.trace.is_some() {
+                            self.step_fills.push((mm_bought, price, qty));
+                        }
+                    }
+                    for c in &mut self.competitors {
+                        let a = account_of(c.0);
+                        if maker_account == a || taker_account == a {
+                            c.2 += qty;
+                        }
                     }
                     if self.active {
                         let taker = match index_of(taker_account)
@@ -496,6 +566,33 @@ impl<'a> Simulation<'a> {
         }
     }
 
+    /// Competitors' kill switches (same rule as the primary MM's).
+    fn competitor_kill_switches(&mut self, t: u64, tape: &mut Vec<PublicTrade>) {
+        let mark = mark_mid_x2(
+            &self.engine,
+            self.last_trade,
+            self.cfg.base.engine.initial_reference,
+        );
+        for k in 0..self.competitors.len() {
+            let i = self.competitors[k].0;
+            let account = self.participants[i].account;
+            let mtm = self.ledger.mtm_ticks(account, mark);
+            let tox = match &self.participants[i].who {
+                Who::Mm(a) => a.toxicity(),
+                Who::Trader(_) => None,
+            };
+            if self.competitors[k].1.observe(t, mtm, tox).is_some() {
+                for o in self.engine.book().orders_of(account) {
+                    let ev = self.apply(Command::Cancel {
+                        account,
+                        order_id: o.id,
+                    });
+                    self.route(t, &ev, tape);
+                }
+            }
+        }
+    }
+
     /// Full book invariants and full ledger reconciliation (O(book + fills)).
     fn full_checks(&self, at: &str) {
         if let Err(e) = self.engine.check_invariants() {
@@ -544,6 +641,7 @@ impl<'a> Simulation<'a> {
                         flatten: flatten_at(&s, t),
                     };
                     if let Err(reason) = self.gate.check(&action, &ctx) {
+                        // (primary MM)
                         self.tracker.gate_rejects += 1;
                         let (request_id, order_id) = match &action {
                             Action::Place(r) => (Some(r.request_id), None),
@@ -559,12 +657,43 @@ impl<'a> Simulation<'a> {
                         continue;
                     }
                 }
+                if let Some(k) = self.competitor(owner) {
+                    let own = self.engine.book().orders_of(account);
+                    let ctx = GateCtx {
+                        step: t,
+                        inventory: self.ledger.account(account).inventory,
+                        own: &own,
+                        mark_mid_x2: mark_mid_x2(
+                            &self.engine,
+                            self.last_trade,
+                            self.cfg.base.engine.initial_reference,
+                        ),
+                        flatten: flatten_at(&s, t),
+                    };
+                    if let Err(reason) = self.competitors[k].1.check(&action, &ctx) {
+                        let (request_id, order_id) = match &action {
+                            Action::Place(r) => (Some(r.request_id), None),
+                            Action::Replace(id, _, _, r) => (Some(*r), Some(*id)),
+                            Action::Cancel(id) | Action::ReduceQty(id, _) => (None, Some(*id)),
+                        };
+                        self.participants[owner].inbox.push(Event::Rejected {
+                            request_id,
+                            account,
+                            order_id,
+                            reason,
+                        });
+                        continue;
+                    }
+                }
                 let ev = self.apply(to_command(action, account));
                 self.route(t, &ev, &mut tape);
             }
             // Kill switch (§7): evaluated on MTM@mark once the MM is active.
             if self.active {
                 self.kill_switch(t, &mut tape);
+                if !self.competitors.is_empty() {
+                    self.competitor_kill_switches(t, &mut tape);
+                }
             }
             if let Err(e) = self.ledger.check_conservation() {
                 panic!("step {t}: {e}");
@@ -607,6 +736,20 @@ impl<'a> Simulation<'a> {
                 cash + inv as f64 * v,
                 self.ledger.mtm_ticks(mm_acct, mark_x2),
             );
+            if let Some(tr) = &mut self.trace {
+                let own = self.engine.book().orders_of(mm_acct);
+                let best = |side: Side| own.iter().filter(move |o| o.side == side).map(|o| o.price);
+                tr.push(TraceStep {
+                    step: t,
+                    v,
+                    mark_mid: mark_x2 as f64 / 2.0,
+                    bid: best(Side::Buy).max(),
+                    ask: best(Side::Sell).min(),
+                    inventory: inv,
+                    pnl_v: cash + inv as f64 * v,
+                    fills: std::mem::take(&mut self.step_fills),
+                });
+            }
             // Obligation presence (§7.1): active, not in flatten mode.
             if can_quote && !flatten_at(&s, t) {
                 let ob = &self.cfg.base.obligation;
@@ -626,19 +769,23 @@ impl<'a> Simulation<'a> {
             for i in order {
                 let account = self.participants[i].account;
                 let is_mm = i == MM;
+                let comp = self.competitor(i);
                 let mut view = market_view(
                     self.cfg,
                     &self.engine,
                     &self.ledger,
                     account,
                     &public,
-                    is_mm && can_quote,
+                    (is_mm || comp.is_some()) && can_quote,
                 );
-                view.kill_switch = is_mm && self.gate.killed().is_some();
+                view.kill_switch = match comp {
+                    Some(k) => self.competitors[k].1.killed().is_some(),
+                    None => is_mm && self.gate.killed().is_some(),
+                };
                 let p = &mut self.participants[i];
                 let inbox = std::mem::take(&mut p.inbox);
                 let actions = match &mut p.who {
-                    Who::Mm(agent) => {
+                    Who::Mm(agent) if is_mm => {
                         let clock = std::time::Instant::now();
                         let a = agent.on_step(&view, &inbox);
                         self.tracker
@@ -646,9 +793,13 @@ impl<'a> Simulation<'a> {
                             .push(clock.elapsed().as_nanos() as u64);
                         a
                     }
+                    Who::Mm(agent) => agent.on_step(&view, &inbox),
                     Who::Trader(tr) => tr.on_step(&view, &world, &inbox),
                 };
                 let latency = p.latency;
+                if comp.is_some() && !can_quote {
+                    continue;
+                }
                 if is_mm && !can_quote {
                     // Warmup: the MM observes only.
                     self.tracker.warmup_dropped += actions.len() as u64;
@@ -717,6 +868,8 @@ impl<'a> Simulation<'a> {
             commands: self.seq as usize,
             recording: self.recording.take(),
             v_path_len: s.close_step as usize,
+            trace: self.trace.take(),
+            competitor_qty: self.competitors.iter().map(|c| c.2).collect(),
         }
     }
 }

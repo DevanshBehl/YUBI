@@ -217,3 +217,20 @@ the diagnosis and the fix (spec §11).
     appears, add resting bids before the close, and review every line
     against §3. The close-order, fill-price and sequencing mutants are all
     caught.
+
+## 13. My governor property test had a false non-vacuity guard (final round)
+
+- **What happened.** A full test run in the final round failed
+  `governor_keeps_presence_above_the_floor` on `assert!(pulls > 0)`. That
+  assertion was added in M9 v2 to show the property was not vacuous. The
+  governor's guarantee (presence ≥ floor) held in the failing case.
+- **Diagnosis.** Proptest drew min_presence ≈ 0.80 and margin ≈ 0.20, a
+  floor of ≈ 0.999. The governor allows the first pull only once
+  present/(measured + latency) ≥ floor, which needs about
+  floor·latency/(1 − floor) ≈ 2,000 present steps, longer than the
+  generated run. So the governor was right not to pull. My guard assumed
+  any floor below 1 leaves room for a pull, and the input range made that
+  false for a small corner of cases. Earlier runs never drew it.
+- **Fix.** The non-vacuity check now applies only for floor ≤ 0.9 (first
+  pull possible within ≤ 45 steps). The failing case is kept in
+  `tests/toxicity_props.proptest-regressions`. No change to the governor.

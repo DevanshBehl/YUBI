@@ -11,6 +11,7 @@ pub mod estimators;
 pub mod ledger;
 pub mod metrics;
 pub mod replay;
+pub mod report;
 pub mod risk;
 pub mod sim;
 pub mod toxicity;

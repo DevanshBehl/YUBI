@@ -361,12 +361,12 @@ pub struct BenchConfig {
     /// Further paired comparisons, each against this strategy (M8 review:
     /// "does toxicity add value over A–S?").
     pub also_paired_vs: Vec<String>,
-    /// The submitted agent (SUBMISSION.md selection rule, `yubi-mm select`):
+    /// The submitted agent (docs/DISCLOSURES.md selection rule, `yubi-mm select`):
     /// the `run` default, and always in `make run`'s strategies.
     pub default_agent: String,
     /// Candidates for `yubi-mm select`.
     pub select_candidates: Vec<String>,
-    /// Amended rule (SUBMISSION.md, post-eval): share of tuning runs per
+    /// Amended rule (docs/DISCLOSURES.md, post-eval): share of tuning runs per
     /// regime that must meet the obligation (or, for `governed`, the
     /// spread/size test).
     pub select_min_met: f64,
@@ -377,6 +377,9 @@ pub struct BenchConfig {
     pub governed: Vec<String>,
     /// The agent if the winner is not a governed strategy.
     pub select_fallback: String,
+    /// `bench --full` robustness check: `default_agent` in the same market
+    /// as these competing MMs (eval seeds, base fees, no tuning).
+    pub competitors: Vec<String>,
     /// Regime names, resolved to `configs/regimes/<name>.toml`.
     pub regimes: Vec<String>,
     /// Worker threads; 0 = `available_parallelism`.
@@ -823,6 +826,7 @@ impl BaseConfig {
             .chain(&b.select_candidates)
             .chain(&b.governed)
             .chain(std::iter::once(&b.select_fallback))
+            .chain(&b.competitors)
             .chain(std::iter::once(&b.default_agent))
         {
             p.req(

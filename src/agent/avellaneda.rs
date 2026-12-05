@@ -219,7 +219,7 @@ impl AvellanedaStoikov {
         })
     }
 
-    /// `as_tox_gov` (post-eval ablation of v2, SUBMISSION.md): `as_tox` v1
+    /// `as_tox_gov` (post-eval ablation of v2, docs/DISCLOSURES.md): `as_tox` v1
     /// with the v2 compliance governor and no gate.
     pub fn with_governor(cfg: &BaseConfig) -> Self {
         let mut a = Self::with_toxicity_v2(cfg, ToxModel::Score);

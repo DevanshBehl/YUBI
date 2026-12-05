@@ -18,12 +18,13 @@ commands:
   validate                 load and validate base.toml and every bench regime
   run                      one session, prints its results row
   bench                    strategies x regimes x eval seeds, base fees
-                           -> out/{results.csv,summary.md,latency.csv,latency.md}
+                           -> out/{results.csv,summary.md,latency.csv,latency.md,
+                                  report.html,img/{jump,results}.svg}
                            (--full adds the bench.fee_cases sensitivity runs)
   tune-naive               grid-search naive's half-spread on tuning seeds
   tune-as                  pick A–S's global gamma on tuning seeds
   tune-tox                 pick as_tox's (alpha, kappa, pull_threshold) on tuning seeds
-  select                   apply the SUBMISSION.md final-agent rule on tuning seeds
+  select                   apply the final-agent rule (docs/DISCLOSURES.md) on tuning seeds
   calibrate                environment statistics (docs/CALIBRATION.md)
   replay <file.cmds>       rebuild a fresh engine from a recorded command stream
                            and check its events against the recording (§9)
@@ -38,6 +39,8 @@ options:
   --record                 run: write the command stream to <out>/run_<seed>.cmds
   --fees-report <file>     bench --full: also write the summary there
                            (docs/RESULTS_FEES.md)
+  --competition-report <f> bench --full: also write the competing-MM check
+                           there (docs/RESULTS_COMPETITION.md)
 ";
 
 struct Args {
@@ -50,6 +53,7 @@ struct Args {
     out: PathBuf,
     full: bool,
     fees_report: Option<PathBuf>,
+    competition_report: Option<PathBuf>,
     record: bool,
 }
 
@@ -66,6 +70,7 @@ fn parse_args() -> Result<Args, String> {
         out: PathBuf::from("out"),
         full: false,
         fees_report: None,
+        competition_report: None,
         record: false,
     };
     while let Some(arg) = it.next() {
@@ -83,6 +88,9 @@ fn parse_args() -> Result<Args, String> {
             "--full" => a.full = true,
             "--record" => a.record = true,
             "--fees-report" => a.fees_report = Some(value("--fees-report")?.into()),
+            "--competition-report" => {
+                a.competition_report = Some(value("--competition-report")?.into())
+            }
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => a.positional.push(arg),
@@ -174,6 +182,27 @@ fn bench(a: &Args, base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
         eprintln!("error: cannot write {}: {e}", a.out.display());
         return ExitCode::from(1);
     }
+    // report.html + standalone charts (final round).
+    match yubi_mm::report::build(base, runs, &out.rows, &summary) {
+        Ok(rep) => {
+            let img = a.out.join("img");
+            let res = std::fs::create_dir_all(&img)
+                .and_then(|_| write("report.html", rep.html))
+                .and_then(|_| {
+                    rep.images
+                        .iter()
+                        .try_for_each(|(n, svg)| std::fs::write(img.join(n), svg))
+                });
+            if let Err(e) = res {
+                eprintln!("error: cannot write the report: {e}");
+                return ExitCode::from(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("error: report: {e}");
+            return ExitCode::from(1);
+        }
+    }
     if let Some(path) = &a.fees_report {
         if !a.full {
             eprintln!("error: --fees-report needs --full");
@@ -189,13 +218,33 @@ fn bench(a: &Args, base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
             return ExitCode::from(1);
         }
     }
+    if a.full {
+        let seeds: Vec<u64> =
+            (base.bench.eval_seed_start..base.bench.eval_seed_start + base.bench.n_eval).collect();
+        let started = std::time::Instant::now();
+        let md = yubi_mm::bench::competition_md(base, runs, &seeds, base.bench.threads);
+        let mut res = std::fs::write(a.out.join("competition.md"), &md);
+        if let (Ok(()), Some(p)) = (&res, &a.competition_report) {
+            res = std::fs::write(p, &md);
+        }
+        if let Err(e) = res {
+            eprintln!("error: cannot write the competition report: {e}");
+            return ExitCode::from(1);
+        }
+        println!(
+            "competing-MM check: {} paired sessions in {:.1} s -> {}/competition.md",
+            2 * runs.len() * seeds.len(),
+            started.elapsed().as_secs_f64(),
+            a.out.display()
+        );
+    }
     print!("\n{summary}");
     let timeouts = out.rows.iter().filter(|r| r.env.warmup_timeout).count();
     if timeouts > 0 {
         println!("\nwarmup_timeout in {timeouts} runs (MM started on priors)");
     }
     println!(
-        "\n{} runs on {} threads in {elapsed:.1} s -> {}/{{results.csv,summary.md,latency.csv,latency.md}}",
+        "\n{} runs on {} threads in {elapsed:.1} s -> {}/{{results.csv,summary.md,latency.csv,latency.md,report.html,img/}}",
         out.rows.len(),
         thread_count(base.bench.threads),
         a.out.display()
@@ -409,7 +458,7 @@ fn tune_tox(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
 /// `select` row: (candidate, regime, seed, PnL@V, obligation met, spread/size test met).
 type SelRow = (usize, usize, u64, f64, bool, bool);
 
-/// Final agent selection (SUBMISSION.md). Tuning seeds and regimes, base
+/// Final agent selection (docs/DISCLOSURES.md). Tuning seeds and regimes, base
 /// fees. Prints the original rule (≥ `obligation.min_met_rate` in every
 /// regime) for the record, and applies the amended rule (post-eval,
 /// conservative):

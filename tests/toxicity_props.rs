@@ -193,8 +193,12 @@ proptest! {
             pulls += usize::from(pull);
             decided.push_back(pull);
         }
-        // Not vacuous: pulls happen when the layer wants them often enough.
-        if wants.len() > 200 && wants.iter().filter(|w| **w).count() > wants.len() / 2 {
+        // Not vacuous: pulls happen when the layer wants them often enough
+        // and the floor leaves room. With floor f the first pull needs
+        // m / (m + latency) ≥ f, i.e. m ≥ f·latency / (1 − f) present steps:
+        // at f = 0.9 that is ≤ 45 steps; near f = 1 it can exceed the run.
+        let floor = min_presence + margin;
+        if floor <= 0.9 && wants.len() > 200 && wants.iter().filter(|w| **w).count() > wants.len() / 2 {
             prop_assert!(pulls > 0);
         }
     }

@@ -335,7 +335,7 @@ The objective is the same lexicographic one as the baselines (§8): most tuning 
 - The governor blocked pulls on ≤ 0.04% of steps.
 - Full table: README, "Toxicity layer v2".
 
-**Post-eval ablation `as_tox_gov`** (disclosed in SUBMISSION):
+**Post-eval ablation `as_tox_gov`** (disclosed in docs/DISCLOSURES.md):
 - It is v1 with the v2 governor and no gate.
 - It is the submitted agent under the amended selection rule.
 - Eval: obligation met in 100% of runs in every regime.
@@ -428,6 +428,32 @@ Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread 
 - **Baseline** *(M4 review; objective M6 review)*: `naive_tuned`, the naive quoter with its half-spread grid-searched over `naive.tune_grid` ({1.0, 1.5, …, 5.0} ticks; fractional h quotes `floor(mid − h)`, `ceil(mid + h)`) by `tune-naive` on the **tuning** regimes and **tuning seeds** only, and frozen in `naive.tuned_half_spread`. One global value, chosen **lexicographically**: (i) the most tuning regimes where the §7.1 obligation is met (≥ 95% of runs), then (ii) the highest PnL@V averaged over the tuning regimes. Not per regime: a per-regime value would give the baseline regime knowledge no strategy has, and none exists for the held-out regime. If the baseline FAILS the obligation in a regime, it stays the baseline there, marked FAILING. The untuned `naive` (h = 2) is still reported. A–S's γ is chosen the same way (`tune-as`, §5.2).
 - **Sizing** *(M4 review; fees M7 review)*: 100 eval seeds per regime (`1000..1100`), 50 tuning seeds, a 5,000-step (500 s) open session, base fees (fee cases in `bench-full`); the held-out regime is reported in its own section.
 - **Outputs:** `out/results.csv` (one row per run), `out/summary.md` (the tables pasted into SUBMISSION.md), `out/latency.csv` and *(M10)* `out/latency.md` (per strategy: median p50, median and max p99, max; recorded in `docs/LATENCY.md`), plus a printed summary table on stdout.
+
+**`out/report.html` (final round; jump rule declared here before any report code was written):**
+
+**"Anatomy of a jump", selection rule (pre-declared, no cherry-picking):**
+- **Run:** eval seed **1000** of the **toxic** regime, base fees.
+- **Jump:** a step t where `|V_t − V_{t−1}| ≥ 5·σ·√dt`, with σ the regime's configured diffusion volatility (`fundamental.sigma`, 1.5 ticks/√s in toxic, so 5σ√dt ≈ 2.37 ticks).
+- **"After warmup":** strategy-independent. The search starts at `Open + sim.warmup_max_steps` (step 310 + 600 = 910), the latest step at which any strategy's warmup can end. It stops before the flatten window.
+- **Choice:** the **first** such step.
+- **Window:** ±30 steps around it.
+- **Series:** V, the mark mid, and the quotes (best own bid and ask) of `naive_tuned` and `as_tox_gov`, with each strategy's fills marked.
+- **Same exogenous events:** both runs use seed 1000, so the V path and the exogenous traders' RNG streams are identical. Book state and fills differ, because each MM's own quotes change what the others trade against.
+
+**Other report sections:**
+- PnL@V and inventory paths of the same two runs;
+- mean markout at h = 1, 10, 50 per strategy (eval seeds, against V);
+- the paired results table with its held-out section;
+- the obligation table.
+
+**Output format:** self-contained HTML with inline SVG, no JavaScript. The jump and results charts are also written to `out/img/{jump,results}.svg` and copied to `docs/img/` for the README.
+
+**Competing market makers (final round; late robustness check, `make bench-full` only, eval seeds, no tuning):**
+- **Setup:** the default agent shares the market with `bench.competitors` (`naive_tuned`, `as`). Each competitor is a full MM with its own account, risk gate, kill switch, `mm_latency` and warmup. Competitors use their own RNG stream (`stream::COMPETITOR`).
+- **Pairing:** each competing session is paired with the default agent's single-MM session of the same seed.
+- **Reported per regime:** ΔPnL@V (competing − single, t, win rate); the agent's share of MM volume (own / (own + competitors')); obligation met and presence; markout vs V at each horizon.
+- **Output:** `out-full/competition.md`, copied to `docs/RESULTS_COMPETITION.md`.
+- **Scope:** nothing is selected or tuned on it. Single-MM runs are unchanged (byte-identical results).
 
 **Time budget (MUST):** *(M4 review: 100 eval seeds; `make run` ≤ 60 s locally, pulls excluded)* default `make run` sizing was about 20 eval seeds × 5 regimes × 3 strategies, with steps per session sized so the full pipeline including the cold Docker build fits in **< 150 s on 2 vCPUs**. `make bench-full` runs a larger configuration (not used by the evaluator).
 
