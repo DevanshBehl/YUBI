@@ -50,7 +50,7 @@ Operator: config → `make run` → report; `replay` any session.
 
 ## 6. Empirical Benchmarks & Performance Metrics
 
-**Environment:** 5,000-step sessions; eval seeds 1000–1099, tuning 0–49; taker fee 2 basis points, maker 0; four regimes plus held-out `heldout_flash`; calibrated to written targets with the naive MM only, before A–S existed (`docs/CALIBRATION.md`). Baseline: Naive MM (tuned baseline) (`naive_tuned`), half-spread 2.5 ticks, tuned under the obligation.
+**Environment:** 5,000-step sessions; eval seeds 1000–1099, tuning 0–49; taker fee 2 basis points, maker 0; four regimes plus held-out `heldout_flash`; calibrated to written targets with the naive MM only, before A–S existed (`docs/CALIBRATION.md`). Baseline: tuned Naive MM (`naive_tuned`)`, half-spread 2.5 ticks, tuned under the obligation.
 
 **Results:** paired Δ PnL at V (t). Obligation met in 100% of eval runs in every regime.
 
