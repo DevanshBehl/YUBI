@@ -36,6 +36,40 @@ section, the obligation table and the competing-MM head-to-head. `make run`
 writes the same page to `out/report.html`; only `make bench-full` adds the
 competition section.
 
+## Quick start
+
+**Requirements:** Docker and `make` (nothing else; the Rust toolchain is pinned inside the image).
+
+```bash
+git clone https://github.com/DevanshBehl/yubi-challenge-devansh-behl.git
+cd yubi-challenge-devansh-behl
+make run
+```
+
+`make run` builds the image and runs the full benchmark: 3 strategies × 5 regimes × 100 seeds = 1,500 sessions. It takes about 50 s cold on a fresh GitHub Actions runner, including image downloads.
+
+**Without `make`** (the commands `make run` executes):
+
+```bash
+docker build -t yubi-mm:local .
+mkdir -p out
+docker run --rm -v "$PWD/out:/app/out" yubi-mm:local
+```
+
+**Outputs** (in `out/`): `summary.md` (results tables), `results.csv` (one row per session), `report.html` and `img/*.svg` (charts; open in a browser), `latency.md` / `latency.csv` (decision latency; wall-clock, so not part of the deterministic output).
+
+**Other commands:**
+
+| Command | What it does |
+|---|---|
+| `make test` | Full test suite (unit, property, adversarial, determinism, golden) |
+| `make bench-full` | All strategies, both fee schedules, competing-MM check (`out-full/`, `docs/RESULTS_FEES.md`, `docs/RESULTS_COMPETITION.md`, `docs/report.html`) |
+| `make replay-check` | Record a session and replay it event-for-event |
+| `make run-local` | Same as `make run` without Docker (needs the pinned Rust toolchain) |
+| `make validate` | Load and validate every config |
+| `cargo run --release -- tune-naive` / `tune-as` / `tune-tox` / `select` | Tuning grids and the final-agent rule (tuning seeds only; `docs/DISCLOSURES.md`) |
+| `cargo run --release -- calibrate` | Environment statistics (`docs/CALIBRATION.md`) |
+
 ## Glossary
 
 | term | meaning |
@@ -149,31 +183,7 @@ reported back: the toxicity markout and the inventory both depend on them.
 - The mid comes from the visible book. The agent never needs V; markouts
   are measured against the mid.
 
-
-## Run
-
-```
-make run        # docker build (pinned images, --locked) + bench, results in ./out
-make test       # cargo test --locked
-make run-local  # same bench without Docker
-make validate   # load and validate every config
-cargo run --release -- tune-naive   # naive half-spread grid search (tuning seeds)
-cargo run --release -- tune-as      # A–S global gamma search (tuning seeds)
-cargo run --release -- tune-tox     # as_tox (alpha, kappa, pull_threshold) grid (tuning seeds)
-cargo run --release -- select       # final-agent rule, docs/DISCLOSURES.md (tuning seeds)
-make bench-full                     # + all strategies, fee cases, competing MMs
-                                    #   -> out-full/, docs/RESULTS_FEES.md, docs/RESULTS_COMPETITION.md
-make replay-check                   # record one session, rebuild the engine from it, compare events
-cargo run --release -- calibrate    # environment statistics, docs/CALIBRATION.md
-```
-
-`make run` writes:
-- `out/results.csv`: one row per run;
-- `out/summary.md`: mean ± 95% CI per metric, paired comparisons against
-  `naive_tuned` and `as`, base fees, held-out regime separately;
-- `out/report.html` and `out/img/*.svg`: the charts;
-- `out/latency.{csv,md}`: decision latency. It is wall-clock time, so it is
-  not part of the deterministic output.
+## Method and results
 
 ### Obligation (§7.1)
 

@@ -1,13 +1,8 @@
-## Submission Header
-
-| Field | Details |
-|---|---|
-| **Problem** | Problem 3 – Adversarial Market-Making Agent |
-| **Candidate Name** | Devansh Behl |
-| **Institution** | Vellore Institute of Technology, Chennai |
-| **Roll Number** | 23BCE1334 |
-| **GitHub Repository** | [yubi-challenge-devansh-behl](https://github.com/DevanshBehl/yubi-challenge-devansh-behl) |
-| **Target Commit Hash** | baade24ff4866d0af7cf4c7849dba28285c7de3a (code freeze) |
+Submission Header: Problem 3 – Adversarial Market-Making Agent\
+Candidate Name: Devansh Behl\
+Institution & Roll Identifier: Vellore Institute of Technology, Chennai | 23BCE1334\
+GitHub Repository Link: https://github.com/DevanshBehl/yubi-challenge-devansh-behl\
+Target Commit Hash: baade24ff4866d0af7cf4c7849dba28285c7de3a (code freeze)
 
 ## 1. Problem Definition
 
