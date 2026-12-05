@@ -1,9 +1,13 @@
-Submission Header: Problem 3 – Adversarial Market-Making Agent
-Candidate Name: Devansh Behl
-Institution & Roll Identifier: Vellore Institute of Technology, Chennai | [ROLL NUMBER]
-GitHub Repository Link: https://github.com/DevanshBehl/yubi-challenge-devansh-behl
-Target Commit Hash: [TARGET COMMIT HASH]
+## Submission Header
 
+| Field | Details |
+|---|---|
+| **Problem** | Problem 3 – Adversarial Market-Making Agent |
+| **Candidate Name** | Devansh Behl |
+| **Institution** | Vellore Institute of Technology, Chennai |
+| **Roll Number** | 23BCE1334 |
+| **GitHub Repository** | [yubi-challenge-devansh-behl](https://github.com/DevanshBehl/yubi-challenge-devansh-behl) |
+| **Target Commit Hash** | `[TARGET COMMIT HASH]` |
 ## 1. Problem Definition
 
 A market maker (MM) earns the spread from uninformed flow, loses to informed flow (adverse selection) and carries inventory risk. It must still quote under a MiFID II RTS 8-style obligation (EU market-making rules): two-sided, ≤ 6 ticks wide, comparable size, ≥ 50% of steps.
