@@ -172,6 +172,7 @@ pub fn build_strategy(
             cfg,
             crate::toxicity::ToxModel::Logreg,
         ))),
+        "as_tox_gov" => Ok(Box::new(avellaneda::AvellanedaStoikov::with_governor(cfg))),
         "as_widen" => Ok(Box::new(avellaneda::AvellanedaStoikov::widened(cfg))),
         "as" | "as_gamma0" => match cfg.avellaneda.variant {
             crate::config::AsVariant::As if name == "as" => {

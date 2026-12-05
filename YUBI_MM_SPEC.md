@@ -335,6 +335,11 @@ The objective is the same lexicographic one as the baselines (§8): most tuning 
 - The governor blocked pulls on ≤ 0.04% of steps.
 - Full table: README, "Toxicity layer v2".
 
+**Post-eval ablation `as_tox_gov`** (disclosed in SUBMISSION):
+- It is v1 with the v2 governor and no gate.
+- It is the submitted agent under the amended selection rule.
+- Eval: obligation met in 100% of runs in every regime.
+
 ---
 
 ## 6. Ledger (`ledger.rs`, integer-only)
@@ -416,13 +421,13 @@ Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread 
 - quotes and messages sent; kill-switch trips;
 - **strategy decision latency p50/p99/max** from `std::time::Instant`. This is written to a separate file and is not part of deterministic output.
 
-**`bench`:** `make run` runs `bench.strategies` = `[naive_tuned, as, as_tox]` × regimes × seeds on the **base fee schedule only** *(M7 and M8 reviews)*. `make bench-full` (`bench --full`) adds `bench.full_strategies` = `[naive, as_gamma0, as_tox_logreg]` and each `bench.fee_cases` entry *(M1 review)*, and writes its summary to `docs/RESULTS_FEES.md`. Paired tables are against `bench.baseline` (`naive_tuned`) and against each `bench.also_paired_vs` entry (`as`, for the A–S variants), with ΔPnL, Δadverse (the adverse-selection component) and Δpresence. The summary header prints each schedule's fee per lot in ticks at the reference price, so the fee scale is visible next to the spreads. MM metrics start at the MM's first quote (§4.1).
+**`bench`:** `make run` runs `bench.strategies` = `[naive_tuned, as, as_tox_gov]` (M9 amendment: baseline, A–S, submitted agent) × regimes × seeds on the **base fee schedule only** *(M7 and M8 reviews)*. `make bench-full` (`bench --full`) adds `bench.full_strategies` = `[naive, as_gamma0, as_widen, as_tox, as_tox_logreg, as_tox_v2, as_tox_logreg_v2]` and each `bench.fee_cases` entry *(M1 review)*, and writes its summary to `docs/RESULTS_FEES.md`. Paired tables are against `bench.baseline` (`naive_tuned`) and against each `bench.also_paired_vs` entry (`as`, for the A–S variants), with ΔPnL, Δadverse (the adverse-selection component) and Δpresence. The summary header prints each schedule's fee per lot in ticks at the reference price, so the fee scale is visible next to the spreads. MM metrics start at the MM's first quote (§4.1).
 - Seeds `0..N_tune` are used for any manual tuning. Report on **disjoint seeds** `1000..1000+N_eval`, plus `heldout_flash`.
 - Parallelize runs with `std::thread::scope`, and collect results sorted by `(strategy, regime, seed)` so the output is deterministic.
 - **Statistics:** mean ± 95% CI (t-distribution) per metric. **Paired** difference vs `bench.baseline` on the same seed, with a paired t-statistic and win rate (ties count ½).
 - **Baseline** *(M4 review; objective M6 review)*: `naive_tuned`, the naive quoter with its half-spread grid-searched over `naive.tune_grid` ({1.0, 1.5, …, 5.0} ticks; fractional h quotes `floor(mid − h)`, `ceil(mid + h)`) by `tune-naive` on the **tuning** regimes and **tuning seeds** only, and frozen in `naive.tuned_half_spread`. One global value, chosen **lexicographically**: (i) the most tuning regimes where the §7.1 obligation is met (≥ 95% of runs), then (ii) the highest PnL@V averaged over the tuning regimes. Not per regime: a per-regime value would give the baseline regime knowledge no strategy has, and none exists for the held-out regime. If the baseline FAILS the obligation in a regime, it stays the baseline there, marked FAILING. The untuned `naive` (h = 2) is still reported. A–S's γ is chosen the same way (`tune-as`, §5.2).
 - **Sizing** *(M4 review; fees M7 review)*: 100 eval seeds per regime (`1000..1100`), 50 tuning seeds, a 5,000-step (500 s) open session, base fees (fee cases in `bench-full`); the held-out regime is reported in its own section.
-- **Outputs:** `out/results.csv` (one row per run), `out/summary.md` (the tables pasted into SUBMISSION.md) and `out/latency.csv`, plus a printed summary table on stdout.
+- **Outputs:** `out/results.csv` (one row per run), `out/summary.md` (the tables pasted into SUBMISSION.md), `out/latency.csv` and *(M10)* `out/latency.md` (per strategy: median p50, median and max p99, max; recorded in `docs/LATENCY.md`), plus a printed summary table on stdout.
 
 **Time budget (MUST):** *(M4 review: 100 eval seeds; `make run` ≤ 60 s locally, pulls excluded)* default `make run` sizing was about 20 eval seeds × 5 regimes × 3 strategies, with steps per session sized so the full pipeline including the cold Docker build fits in **< 150 s on 2 vCPUs**. `make bench-full` runs a larger configuration (not used by the evaluator).
 
@@ -433,6 +438,13 @@ Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread 
 - Same config and seed must give a **byte-identical** `results.csv`, excluding the latency columns. Test this in `tests/determinism.rs` with two runs and compare hashes.
 - **Invariant cadence** *(M5 review)*: `ledger.check_conservation()` runs every step. The full book check and the full ledger reconciliation run every `sim.invariant_every` (100) steps and at session end. `tests/invariant_soak.rs` runs every regime (held-out included) × 10 seeds with both full checks on every step.
 - `--record` writes the command stream of one run to `out/run_<seed>.cmds` (one line of text per `SequencedCommand`). `replay` rebuilds the engine from that file and asserts identical events. This is a cheap equivalent of the Atlas WAL, kept for the defence.
+- *Implemented at M10 (`src/replay.rs`):*
+  - **File layout:** a magic line, a `# run …` description, a `# engine …` header with the engine parameters (so replay needs no config), one line per command, and a `# events count=… fnv1a64=…` trailer.
+  - **What "identical events" means:** the same count and the same FNV-1a 64 digest of a canonical, build-stable text encoding of every event (`replay::encode_event`; not `Debug` or `DefaultHasher`, which are not stable).
+  - **Safety:** replay refuses non-increasing sequence numbers and runs the full book invariant check at the end.
+  - **Cost:** recording is opt-in, so the bench does not pay for it. Replaying a 31k-command session takes about 0.01 s.
+  - **Commands:** `make replay-check` records and replays one session.
+  - **Limitation:** a tampered field that no event echoes cannot be detected, because the check is on events, not commands. An example is the quantity of a post-only order rejected for crossing; its `Rejected` event has no qty. `tests/replay.rs` documents this.
 
 ---
 
@@ -459,7 +471,8 @@ Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread 
 | `strategy_props.rs` | §5.4 rounding and sanity; A–S monotonicity (higher q gives a lower r; higher σ gives a wider δ); estimators are causal (perturbing future data doesn't change the current estimate) |
 | `adversarial.rs` | Empty or one-sided book; zero liquidity; a huge market order; jump of ±50σ; 100% informed flow (MM loss bounded by the kill switch); sniper-only flow; session close with inventory; pathological configs rejected at load. *(M8)* "Zero liquidity" = no takers at all (a market with no LPs is refused at load); "50σ" = 50 × σ in ticks/√s (50 ticks in calm) |
 | `determinism.rs` | §9 |
-| `golden.rs` | Fixed command stream gives the checked-in events JSON |
+| `golden.rs` | Fixed command stream gives the checked-in events JSON. *M10: canonical text instead of JSON (`tests/golden/basic.{cmds,events}`, no JSON dependency). The hand-written stream reaches every event type and every cancel and expire reason, and was reviewed line by line* |
+| `replay.rs` | *(M10)* §9: recorded sessions (all regimes, 4 strategies) replay to identical events; recording leaves the run unchanged and is deterministic; every command round-trips through the text format (proptest); tampering, dropped commands, reordering and missing headers are detected |
 
 **`AI_LOG.md` (MUST be kept as you go):** whenever AI-generated code is wrong, add an entry with what it generated, the symptom, the diagnosis and the fix. SUBMISSION.md §8 requires at least one real instance.
 

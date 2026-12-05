@@ -69,6 +69,8 @@ pub struct MmTracker {
     obl_spread_n: u64,
     /// Steps with an in-limit spread that failed only the comparable-size rule.
     obl_size_fail: u64,
+    /// Two-sided steps whose spread exceeded the obligation limit.
+    obl_spread_fail: u64,
     /// Kill switch `(step, reason)`, if it tripped.
     pub kill: Option<(u64, &'static str)>,
 }
@@ -157,6 +159,8 @@ impl MmTracker {
                 } else {
                     self.obl_size_fail += 1;
                 }
+            } else {
+                self.obl_spread_fail += 1;
             }
         }
     }
@@ -272,6 +276,11 @@ impl MmTracker {
                 f64::NAN
             } else {
                 100.0 * self.obl_size_fail as f64 / self.obl_steps as f64
+            },
+            spread_fail_pct: if self.obl_steps == 0 {
+                f64::NAN
+            } else {
+                100.0 * self.obl_spread_fail as f64 / self.obl_steps as f64
             },
             kill_step: self.kill.map(|k| k.0),
             kill_reason: self.kill.map(|k| k.1),
@@ -480,6 +489,8 @@ pub struct RunResult {
     pub quoted_spread: f64,
     /// % of measured steps lost only to the comparable-size rule.
     pub size_fail_pct: f64,
+    /// % of measured steps two-sided but wider than `obligation.max_spread_ticks`.
+    pub spread_fail_pct: f64,
     pub obligation_met: bool,
     pub kill_step: Option<u64>,
     pub kill_reason: Option<&'static str>,
@@ -514,7 +525,7 @@ pub fn csv_header(horizons: &[u64]) -> String {
     h.push_str(
         ",quotes,messages,gate_rejects,engine_rejects,warmup_dropped,first_quote_step,public_trades,v_close",
     );
-    h.push_str(",presence_pct,quoted_spread,size_fail_pct,obligation_met,kill_step,kill_reason");
+    h.push_str(",presence_pct,quoted_spread,size_fail_pct,spread_fail_pct,obligation_met,kill_step,kill_reason");
     h.push_str(
         ",clamp_pct,src_prior_pct,src_public_pct,src_blend_pct,src_own_pct,sigma_hat,k_hat,a_hat,\
          pulled_pct,tox_score,gate_pct,governor_pct",
@@ -573,10 +584,11 @@ impl RunResult {
         );
         let _ = write!(
             s,
-            ",{},{},{},{},{},{}",
+            ",{},{},{},{},{},{},{}",
             f(r.presence_pct),
             f(r.quoted_spread),
             f(r.size_fail_pct),
+            f(r.spread_fail_pct),
             u8::from(r.obligation_met),
             r.kill_step.map_or(String::new(), |x| x.to_string()),
             r.kill_reason.unwrap_or("")

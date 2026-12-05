@@ -237,29 +237,33 @@ impl Agent for Recorder {
     }
 }
 
-/// v1 or v2 toxicity agent.
+/// v1 (0), v2 (1) or governor-only `as_tox_gov` (2) toxicity agent.
 #[derive(Debug, Clone, Copy)]
-struct Variant(ToxModel, bool);
+struct Variant(ToxModel, u8);
 
 impl From<ToxModel> for Variant {
     fn from(m: ToxModel) -> Self {
-        Variant(m, false)
+        Variant(m, 0)
     }
 }
 
 impl Variant {
-    const ALL: [Variant; 4] = [
-        Variant(ToxModel::Score, false),
-        Variant(ToxModel::Logreg, false),
-        Variant(ToxModel::Score, true),
-        Variant(ToxModel::Logreg, true),
+    const ALL: [Variant; 5] = [
+        Variant(ToxModel::Score, 0),
+        Variant(ToxModel::Logreg, 0),
+        Variant(ToxModel::Score, 1),
+        Variant(ToxModel::Logreg, 1),
+        Variant(ToxModel::Score, 2),
     ];
     fn build(self, cfg: &BaseConfig) -> AvellanedaStoikov {
-        if self.1 {
-            AvellanedaStoikov::with_toxicity_v2(cfg, self.0)
-        } else {
-            AvellanedaStoikov::with_toxicity(cfg, self.0)
+        match self.1 {
+            0 => AvellanedaStoikov::with_toxicity(cfg, self.0),
+            1 => AvellanedaStoikov::with_toxicity_v2(cfg, self.0),
+            _ => AvellanedaStoikov::with_governor(cfg),
         }
+    }
+    fn governed(self) -> bool {
+        self.1 > 0
     }
 }
 
@@ -355,7 +359,7 @@ fn pulls_never_break_the_obligation_accounting() {
             }
             let recomputed = 100.0 * present as f64 / measured as f64;
             // v2: the governor's own count is exactly the simulator's.
-            if model.1 {
+            if model.governed() {
                 for (v, ev, _) in log.iter() {
                     probe.on_step(v, ev);
                 }
@@ -391,7 +395,7 @@ fn pulls_never_break_the_obligation_accounting() {
 fn every_requested_size_pair_is_comparable() {
     // Within one step, the sizes the layer requests for the two sides keep
     // the RTS 8 rule (it can only shrink the threatened side so far).
-    let (cfg, _, log) = recorded("toxic", Variant(ToxModel::Score, false), 6);
+    let (cfg, _, log) = recorded("toxic", Variant(ToxModel::Score, 0), 6);
     let ratio = cfg.base.obligation.min_size_ratio;
     let mut both = 0;
     for (_, _, acts) in log.borrow().iter() {
@@ -413,7 +417,7 @@ fn every_requested_size_pair_is_comparable() {
 fn v2_gate_stays_shut_without_matured_fills_and_governor_blocks_low_presence() {
     // Before any own fill matures the gate is shut: v2 quotes exactly like
     // plain A–S on the same views.
-    let (cfg, _, log) = recorded("calm", Variant(ToxModel::Score, true), 5);
+    let (cfg, _, log) = recorded("calm", Variant(ToxModel::Score, 1), 5);
     let mut plain = AvellanedaStoikov::new(&cfg.base);
     let mut v2 = AvellanedaStoikov::with_toxicity_v2(&cfg.base, ToxModel::Score);
     for (v, ev, _) in log.borrow().iter() {
@@ -442,21 +446,49 @@ fn v2_gate_stays_shut_without_matured_fills_and_governor_blocks_low_presence() {
 fn governor_holds_presence_under_maximal_pull_pressure() {
     // Stress (not the frozen config): gate forced open as soon as the own
     // markout is negative (c = 0), and the layer wants to pull every side on
-    // every step (threshold 0). v1 collapses; v2's governor holds presence.
+    // every step (threshold 0). v1 collapses; the governor (v2, as_tox_gov)
+    // holds presence.
     for (regime, seed) in [("toxic", 2), ("calm", 7)] {
         let mut cfg = load(regime);
         cfg.base.toxicity.gate_c = 0.0;
         cfg.base.toxicity.pull_threshold = 0.0;
         let run = |name: &str| yubi_mm::bench::run_one(&cfg, name, seed).unwrap();
-        let (v1, v2) = (run("as_tox"), run("as_tox_v2"));
+        let v1 = run("as_tox");
         let floor = 100.0 * cfg.base.obligation.min_presence;
         assert!(v1.presence_pct < floor, "{regime}: v1 {}", v1.presence_pct);
-        assert!(
-            v2.agent.governor_pct > 1.0,
-            "{regime}: governor never bound"
-        );
-        assert!(v2.agent.pulled_pct > 5.0, "{regime}: no pulls");
-        assert!(v2.presence_pct >= floor, "{regime}: v2 {}", v2.presence_pct);
-        assert!(v2.obligation_met, "{regime}");
+        for name in ["as_tox_v2", "as_tox_gov"] {
+            let g = run(name);
+            assert!(
+                g.agent.governor_pct > 1.0,
+                "{regime}/{name}: governor never bound"
+            );
+            assert!(g.agent.pulled_pct > 5.0, "{regime}/{name}: no pulls");
+            assert!(
+                g.presence_pct >= floor,
+                "{regime}/{name}: {}",
+                g.presence_pct
+            );
+            assert!(g.obligation_met, "{regime}/{name}");
+        }
     }
+}
+
+#[test]
+fn as_tox_gov_is_v1_until_the_governor_binds() {
+    // Governor-only ablation: same actions as v1 `as_tox` on every step up to
+    // the first step where the governor disallows pulls.
+    let (cfg, _, log) = recorded("toxic", Variant(ToxModel::Score, 2), 3);
+    let mut v1 = AvellanedaStoikov::with_toxicity(&cfg.base, ToxModel::Score);
+    let mut gov = AvellanedaStoikov::with_governor(&cfg.base);
+    let mut compared = 0;
+    for (v, ev, _) in log.borrow().iter() {
+        let (a, b) = (v1.on_step(v, ev), gov.on_step(v, ev));
+        let (_, measured, allows) = gov.v2_state().unwrap();
+        if measured > 0 && !allows {
+            break;
+        }
+        assert_eq!(a, b, "step {}", v.step);
+        compared += 1;
+    }
+    assert!(compared > 300, "{compared}");
 }

@@ -1,0 +1,51 @@
+Rejected req=1 acct=1 oid=- MarketNotOpen
+StatusChanged PostOnly
+Accepted req=2 oid=1 acct=1 B px=9990 qty=5 resting=5
+Accepted req=3 oid=2 acct=2 S px=10010 qty=5 resting=5
+Rejected req=4 acct=3 oid=- PostOnlyWouldCross
+Rejected req=5 acct=3 oid=- MarketNotOpen
+StatusChanged Open
+Accepted req=6 oid=3 acct=3 B px=9995 qty=4 resting=4
+Fill id=9.0 maker=3/3 taker=4/4 S px=9995 qty=4
+Fill id=9.1 maker=1/1 taker=4/4 S px=9990 qty=2
+Accepted req=7 oid=4 acct=4 S px=9985 qty=6 resting=0
+Fill id=10.0 maker=2/2 taker=5/4 B px=10010 qty=3
+Accepted req=8 oid=5 acct=4 B px=- qty=3 resting=0
+Accepted req=9 oid=6 acct=2 S px=10012 qty=3 resting=3
+Expired req=10 oid=7 acct=4 qty=20 FokUnfillable
+Fill id=13.0 maker=2/2 taker=8/4 B px=10010 qty=2
+Fill id=13.1 maker=6/2 taker=8/4 B px=10012 qty=2
+Accepted req=11 oid=8 acct=4 B px=10012 qty=4 resting=0
+Rejected req=12 acct=2 oid=- SelfTradePrevented
+Accepted req=13 oid=9 acct=2 B px=9990 qty=2 resting=2
+Cancelled oid=1 acct=1 qty=3 SelfTradeMaker
+Fill id=16.0 maker=9/2 taker=10/1 S px=9990 qty=1
+Accepted req=14 oid=10 acct=1 S px=9990 qty=1 resting=0
+Accepted req=15 oid=11 acct=2 B px=9980 qty=5 resting=5
+Reduced oid=11 acct=2 removed=3 new=2
+Rejected req=- acct=2 oid=11 QuantityNotReduced
+Rejected req=- acct=1 oid=11 UnknownOrder
+Cancelled oid=11 acct=2 qty=2 Replaced
+Accepted req=16 oid=12 acct=2 B px=9985 qty=4 resting=4
+Rejected req=17 acct=2 oid=999 UnknownOrder
+Cancelled oid=12 acct=2 qty=4 UserRequested
+Rejected req=- acct=2 oid=12 UnknownOrder
+Rejected req=18 acct=1 oid=- OutsideCollar
+Rejected req=19 acct=1 oid=- QuantityNotPositive
+Rejected req=20 acct=1 oid=- PriceRequired
+Rejected req=21 acct=1 oid=- PriceNotAllowed
+Rejected req=22 acct=1 oid=- PostOnlyRequiresLimit
+Accepted req=23 oid=13 acct=5 B px=9997 qty=2 resting=2
+Cancelled oid=13 acct=5 qty=2 SelfTradeMaker
+Expired req=24 oid=14 acct=5 qty=1 SelfTradePrevented
+Accepted req=25 oid=15 acct=3 S px=9997 qty=1 resting=1
+Fill id=33.0 maker=9/2 taker=16/4 S px=9990 qty=1
+Expired req=26 oid=16 acct=4 qty=49 Unfilled
+Accepted req=27 oid=17 acct=1 B px=9980 qty=1 resting=1
+Accepted req=28 oid=18 acct=2 B px=9980 qty=2 resting=2
+Cancelled oid=15 acct=3 qty=1 SessionClosed
+Cancelled oid=6 acct=2 qty=1 SessionClosed
+Cancelled oid=17 acct=1 qty=1 SessionClosed
+Cancelled oid=18 acct=2 qty=2 SessionClosed
+StatusChanged Closed
+Rejected req=29 acct=1 oid=- MarketNotOpen

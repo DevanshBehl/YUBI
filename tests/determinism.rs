@@ -28,6 +28,7 @@ fn csv(seeds: Vec<u64>, threads: usize) -> String {
             "as_widen".into(),
             "as_tox_v2".into(),
             "as_tox_logreg_v2".into(),
+            "as_tox_gov".into(),
         ],
         seeds,
         fee_schedules: fee_schedules(&base).unwrap(),
@@ -51,8 +52,8 @@ fn same_seed_gives_byte_identical_results_csv_on_any_thread_count() {
     assert_eq!(hash(&a), hash(&b));
     assert_eq!(a, b);
     assert_eq!(a, c, "results depend on the thread count");
-    // 2 regimes × 8 strategies × 2 seeds × 2 fee schedules, plus the header.
-    assert_eq!(a.lines().count(), 1 + 2 * 8 * 2 * 2);
+    // 2 regimes × 9 strategies × 2 seeds × 2 fee schedules, plus the header.
+    assert_eq!(a.lines().count(), 1 + 2 * 9 * 2 * 2);
 }
 
 #[test]

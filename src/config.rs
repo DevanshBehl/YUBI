@@ -366,6 +366,17 @@ pub struct BenchConfig {
     pub default_agent: String,
     /// Candidates for `yubi-mm select`.
     pub select_candidates: Vec<String>,
+    /// Amended rule (SUBMISSION.md, post-eval): share of tuning runs per
+    /// regime that must meet the obligation (or, for `governed`, the
+    /// spread/size test).
+    pub select_min_met: f64,
+    /// Spread/size test: a run passes if two-sided-but-failing steps are at
+    /// most this % of its measured steps.
+    pub select_rule_fail_pct: f64,
+    /// Strategies with the compliance governor.
+    pub governed: Vec<String>,
+    /// The agent if the winner is not a governed strategy.
+    pub select_fallback: String,
     /// Regime names, resolved to `configs/regimes/<name>.toml`.
     pub regimes: Vec<String>,
     /// Worker threads; 0 = `available_parallelism`.
@@ -393,6 +404,7 @@ pub const STRATEGIES: &[&str] = &[
     "as_widen",
     "as_tox_v2",
     "as_tox_logreg_v2",
+    "as_tox_gov",
 ];
 
 // ---------------------------------------------------------------------------
@@ -809,6 +821,8 @@ impl BaseConfig {
             .chain(&b.full_strategies)
             .chain(&b.also_paired_vs)
             .chain(&b.select_candidates)
+            .chain(&b.governed)
+            .chain(std::iter::once(&b.select_fallback))
             .chain(std::iter::once(&b.default_agent))
         {
             p.req(

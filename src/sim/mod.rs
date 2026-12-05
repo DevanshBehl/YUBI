@@ -304,8 +304,10 @@ pub struct SessionOutput {
     pub result: RunResult,
     /// MM decision latency: wall-clock, so kept out of `result`.
     pub latency: crate::metrics::LatencyStats,
-    /// Every command applied, in order (for replay, M10).
+    /// Number of commands applied.
     pub commands: usize,
+    /// The command stream and event digest, if recording was on (§9).
+    pub recording: Option<crate::replay::Recording>,
     pub v_path_len: usize,
 }
 
@@ -328,6 +330,7 @@ pub struct Simulation<'a> {
     active: bool,
     /// `V` this step (for the taker-edge statistics).
     cur_v: f64,
+    recording: Option<crate::replay::Recording>,
 }
 
 impl<'a> Simulation<'a> {
@@ -363,7 +366,15 @@ impl<'a> Simulation<'a> {
             env: EnvTracker::default(),
             active: false,
             cur_v: 0.0,
+            recording: None,
         })
+    }
+
+    /// Record every engine command and digest every event (`run --record`,
+    /// spec §9). Off by default: the bench does not pay for it.
+    pub fn record(mut self) -> Self {
+        self.recording = Some(crate::replay::Recording::default());
+        self
     }
 
     /// Add an extra exogenous trader (tests and external scenarios: a huge
@@ -386,7 +397,11 @@ impl<'a> Simulation<'a> {
 
     fn apply(&mut self, cmd: Command) -> Vec<Event> {
         self.seq += 1;
-        let ev = self.engine.apply(&SequencedCommand { seq: self.seq, cmd });
+        let sc = SequencedCommand { seq: self.seq, cmd };
+        let ev = self.engine.apply(&sc);
+        if let Some(r) = &mut self.recording {
+            r.push(&sc, &ev);
+        }
         self.ledger.apply_events(&ev);
         ev
     }
@@ -700,6 +715,7 @@ impl<'a> Simulation<'a> {
             result,
             latency,
             commands: self.seq as usize,
+            recording: self.recording.take(),
             v_path_len: s.close_step as usize,
         }
     }

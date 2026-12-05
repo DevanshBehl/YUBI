@@ -1,0 +1,40 @@
+# yubi-mm command stream v1
+# run golden: hand-written stream exercising every command and event path
+# engine initial_reference=10000 collar_ticks=500 compaction_min_tombstones=32 compaction_ratio_pct=50
+1 P 1 1 B L 9990 5 GTC 0 CT
+2 S PostOnly
+3 P 2 1 B L 9990 5 GTC 1 CT
+4 P 3 2 S L 10010 5 GTC 1 CT
+5 P 4 3 S L 9980 2 GTC 1 CT
+6 P 5 3 B M - 1 IOC 0 CT
+7 S Open
+8 P 6 3 B L 9995 4 GTC 0 CT
+9 P 7 4 S L 9985 6 GTC 0 CT
+10 P 8 4 B M - 3 IOC 0 CT
+11 P 9 2 S L 10012 3 GTC 0 CT
+12 P 10 4 B L 10012 20 FOK 0 CT
+13 P 11 4 B L 10012 4 FOK 0 CT
+14 P 12 2 B L 10012 1 IOC 0 CT
+15 P 13 2 B L 9990 2 GTC 0 CT
+16 P 14 1 S L 9990 1 GTC 0 CM
+17 P 15 2 B L 9980 5 GTC 0 CT
+18 R 2 11 2
+19 R 2 11 2
+20 R 1 11 1
+21 X 16 2 11 9985 4
+22 X 17 2 999 9985 4
+23 C 2 12
+24 C 2 12
+25 P 18 1 S L 9400 1 GTC 0 CT
+26 P 19 1 B L 10000 0 GTC 0 CT
+27 P 20 1 B L - 1 GTC 0 CT
+28 P 21 1 B M 10000 1 IOC 0 CT
+29 P 22 1 B M - 1 GTC 1 CT
+30 P 23 5 B L 9997 2 GTC 0 CT
+31 P 24 5 S L 9997 1 GTC 0 CB
+32 P 25 3 S L 9997 1 GTC 0 CT
+33 P 26 4 S M - 50 IOC 0 CT
+34 P 27 1 B L 9980 1 GTC 0 CT
+35 P 28 2 B L 9980 2 GTC 0 CT
+36 S Closed
+37 P 29 1 B L 9990 1 GTC 0 CT

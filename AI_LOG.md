@@ -195,3 +195,25 @@ the diagnosis and the fix (spec §11).
 - **One of my six mutants was a no-op** (`let _ = 0;`), so it counted for
   nothing. Feature causality is still covered by the v1 mutant "markout uses
   fill-time mid", which is caught.
+
+## 12. My replay tests checked the wrong things twice (M10)
+
+- **Tamper test.** I tampered with an order's quantity and expected replay
+  to report a divergence. It reported identical events.
+  - **Diagnosis:** the line I picked was a post-only order rejected for
+    crossing, and a `Rejected` event carries no quantity. So the event
+    stream really was identical, and replay was right. The test's premise
+    was wrong.
+  - **Fix:** tamper with the account instead. Every Place ends in a
+    disposition that echoes it. The limitation (replay checks events, not
+    commands) is now written down in spec §9.
+- **Golden stream.** The first hand-written stream I generated did not
+  reach the paths it was meant to cover. I had computed the order ids
+  wrongly, so ReduceQty, Replace and Cancel only produced `UnknownOrder`.
+  - **Mutation check:** after I fixed that, the mutant "close cancels bids
+    before asks" still survived, because an IOC sweep had removed every
+    resting bid before the close.
+  - **Fix:** rewrite the stream so every event type and every reason
+    appears, add resting bids before the close, and review every line
+    against §3. The close-order, fill-price and sequencing mutants are all
+    caught.

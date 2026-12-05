@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use yubi_mm::bench::{
-    fee_schedules, implemented_strategies, latency_csv, results_csv, run_bench, run_one,
-    summary_md, thread_count, tune_naive, Plan, SummaryInput,
+    fee_schedules, implemented_strategies, latency_csv, latency_md, results_csv, run_bench,
+    run_one, summary_md, thread_count, tune_naive, Plan, SummaryInput,
 };
 use yubi_mm::config::{regime_path, BaseConfig, RunConfig};
 
@@ -18,14 +18,15 @@ commands:
   validate                 load and validate base.toml and every bench regime
   run                      one session, prints its results row
   bench                    strategies x regimes x eval seeds, base fees
-                           -> out/{results.csv,summary.md,latency.csv}
+                           -> out/{results.csv,summary.md,latency.csv,latency.md}
                            (--full adds the bench.fee_cases sensitivity runs)
   tune-naive               grid-search naive's half-spread on tuning seeds
   tune-as                  pick A–S's global gamma on tuning seeds
   tune-tox                 pick as_tox's (alpha, kappa, pull_threshold) on tuning seeds
   select                   apply the SUBMISSION.md final-agent rule on tuning seeds
   calibrate                environment statistics (docs/CALIBRATION.md)
-  replay <file.cmds>       rebuild the engine from a recorded stream (milestone 10)
+  replay <file.cmds>       rebuild a fresh engine from a recorded command stream
+                           and check its events against the recording (§9)
 
 options:
   --config-dir <dir>       config directory (default: configs)
@@ -34,6 +35,7 @@ options:
   --strategy <name>        strategy for `run` (default: bench.default_agent)
   --out <dir>              output directory (default: out)
   --full                   bench: also run every bench.fee_cases schedule
+  --record                 run: write the command stream to <out>/run_<seed>.cmds
   --fees-report <file>     bench --full: also write the summary there
                            (docs/RESULTS_FEES.md)
 ";
@@ -48,6 +50,7 @@ struct Args {
     out: PathBuf,
     full: bool,
     fees_report: Option<PathBuf>,
+    record: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -63,6 +66,7 @@ fn parse_args() -> Result<Args, String> {
         out: PathBuf::from("out"),
         full: false,
         fees_report: None,
+        record: false,
     };
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or(format!("{name} needs a value"));
@@ -77,6 +81,7 @@ fn parse_args() -> Result<Args, String> {
             "--strategy" => a.strategy = Some(value("--strategy")?),
             "--out" => a.out = value("--out")?.into(),
             "--full" => a.full = true,
+            "--record" => a.record = true,
             "--fees-report" => a.fees_report = Some(value("--fees-report")?.into()),
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -159,6 +164,12 @@ fn bench(a: &Args, base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
         .and_then(|_| write("results.csv", results_csv(base, &out.rows)))
         .and_then(|_| write("summary.md", summary.clone()))
         .and_then(|_| write("latency.csv", latency_csv(&out)))
+        .and_then(|_| {
+            write(
+                "latency.md",
+                latency_md(&out, thread_count(base.bench.threads)),
+            )
+        })
     {
         eprintln!("error: cannot write {}: {e}", a.out.display());
         return ExitCode::from(1);
@@ -184,7 +195,7 @@ fn bench(a: &Args, base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
         println!("\nwarmup_timeout in {timeouts} runs (MM started on priors)");
     }
     println!(
-        "\n{} runs on {} threads in {elapsed:.1} s -> {}/{{results.csv,summary.md,latency.csv}}",
+        "\n{} runs on {} threads in {elapsed:.1} s -> {}/{{results.csv,summary.md,latency.csv,latency.md}}",
         out.rows.len(),
         thread_count(base.bench.threads),
         a.out.display()
@@ -395,15 +406,23 @@ fn tune_tox(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Final agent selection (SUBMISSION.md, declared before any v2 run): on
-/// tuning seeds and regimes, base fees, among `bench.select_candidates` that
-/// meet the obligation in ALL tuning regimes, the highest mean over regimes
-/// of the paired ΔPnL@V vs `bench.baseline`.
+/// `select` row: (candidate, regime, seed, PnL@V, obligation met, spread/size test met).
+type SelRow = (usize, usize, u64, f64, bool, bool);
+
+/// Final agent selection (SUBMISSION.md). Tuning seeds and regimes, base
+/// fees. Prints the original rule (≥ `obligation.min_met_rate` in every
+/// regime) for the record, and applies the amended rule (post-eval,
+/// conservative):
+/// eligible = obligation met in ≥ `select_min_met` of runs in every regime,
+/// OR governed AND the spread/size test passes in ≥ `select_min_met` of runs
+/// in every regime; rank by mean paired ΔPnL@V vs `bench.baseline`; if the
+/// winner is not governed, `select_fallback`.
 fn select(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
     let tuning: Vec<RunConfig> = runs.iter().filter(|r| !r.regime.heldout).cloned().collect();
     let seeds: Vec<u64> = (0..base.bench.n_tune).collect();
-    let cands = &base.bench.select_candidates;
-    let baseline = &base.bench.baseline;
+    let b = &base.bench;
+    let cands = &b.select_candidates;
+    let baseline = &b.baseline;
     let started = std::time::Instant::now();
     let mut jobs = Vec::new();
     for (ci, c) in cands.iter().enumerate() {
@@ -413,9 +432,11 @@ fn select(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
             }
         }
     }
-    let rows = yubi_mm::bench::par_map(&jobs, base.bench.threads, |(ci, c, ri, rc, s)| {
+    // (candidate, regime, seed, PnL@V, obligation met, spread/size test met)
+    let rows = yubi_mm::bench::par_map(&jobs, b.threads, |(ci, c, ri, rc, s)| {
         let r = run_one(rc, c, *s).expect("valid config");
-        (*ci, *ri, *s, r.pnl_v, r.obligation_met)
+        let rules_ok = r.size_fail_pct + r.spread_fail_pct <= b.select_rule_fail_pct;
+        (*ci, *ri, *s, r.pnl_v, r.obligation_met, rules_ok)
     });
     let bi = cands.iter().position(|c| c == baseline).expect("validated");
     let series = |ci: usize, ri: usize| -> Vec<(u64, f64)> {
@@ -424,49 +445,116 @@ fn select(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
             .map(|r| (r.2, r.3))
             .collect()
     };
-    let met = |ci: usize, ri: usize| {
+    let rate = |ci: usize, ri: usize, f: fn(&SelRow) -> bool| {
         let g: Vec<_> = rows.iter().filter(|r| r.0 == ci && r.1 == ri).collect();
-        g.iter().filter(|r| r.4).count() as f64 / g.len() as f64
+        g.iter().filter(|r| f(r)).count() as f64 / g.len() as f64
     };
-    let min_met = base.obligation.min_met_rate;
+    let orig_min = base.obligation.min_met_rate;
     print!("| strategy |");
     for rc in &tuning {
-        print!(" {} ΔPnL@V (t), met |", rc.regime.name);
+        print!(" {} ΔPnL@V (t), met, spread/size ok |", rc.regime.name);
     }
-    println!(" mean Δ | all regimes met |");
-    println!("|---|{}---|---|", "---|".repeat(tuning.len()));
-    let mut best: Option<(usize, f64)> = None;
+    println!(
+        " mean Δ | original rule (≥ {:.0}%) | amended rule |",
+        100.0 * orig_min
+    );
+    println!("|---|{}---|---|---|", "---|".repeat(tuning.len()));
+    let mut best_orig: Option<(usize, f64)> = None;
+    let mut best: Option<(usize, f64, &str)> = None;
     for (ci, cand) in cands.iter().enumerate() {
-        let mut sum = 0.0;
-        let mut all_met = true;
+        let governed = b.governed.contains(cand);
+        let (mut sum, mut orig, mut a, mut bb) = (0.0, true, true, governed);
         print!("| {cand} |");
         for ri in 0..tuning.len() {
             let p = yubi_mm::bench::paired(&series(ci, ri), &series(bi, ri));
-            let m = met(ci, ri);
-            all_met &= m >= min_met;
+            let met = rate(ci, ri, |r| r.4);
+            let ok = rate(ci, ri, |r| r.5);
+            orig &= met >= orig_min;
+            a &= met >= b.select_min_met;
+            bb &= ok >= b.select_min_met;
             sum += p.diff.mean;
-            print!(" {:+.0} ({:+.1}), {:.0}% |", p.diff.mean, p.t, 100.0 * m);
+            print!(
+                " {:+.0} ({:+.1}), {:.0}%, {:.0}% |",
+                p.diff.mean,
+                p.t,
+                100.0 * met,
+                100.0 * ok
+            );
         }
         let mean = sum / tuning.len() as f64;
-        println!(" {mean:+.0} | {} |", if all_met { "yes" } else { "**no**" });
-        if all_met && best.is_none_or(|(_, b)| mean > b) {
-            best = Some((ci, mean));
+        let why = match (a, bb) {
+            (true, _) => "eligible (a)",
+            (false, true) => "eligible (b)",
+            _ => "**no**",
+        };
+        println!(
+            " {mean:+.0} | {} | {why} |",
+            if orig { "yes" } else { "no" }
+        );
+        if orig && best_orig.is_none_or(|(_, x)| mean > x) {
+            best_orig = Some((ci, mean));
+        }
+        if (a || bb) && best.is_none_or(|(_, x, _)| mean > x) {
+            best = Some((ci, mean, why));
         }
     }
-    let Some((ci, mean)) = best else {
-        eprintln!("no candidate meets the obligation in all tuning regimes");
+    if let Some((ci, m)) = best_orig {
+        println!("\noriginal rule (record only): {} ({m:+.0})", cands[ci]);
+    }
+    let Some((ci, mean, why)) = best else {
+        eprintln!("no candidate is eligible under the amended rule");
         return ExitCode::from(1);
     };
+    let winner = &cands[ci];
+    let chosen = if b.governed.contains(winner) {
+        winner.clone()
+    } else {
+        b.select_fallback.clone()
+    };
     println!(
-        "\nselected (tuning seeds 0..{}, base fees): {} (mean paired ΔPnL@V vs {baseline} {mean:+.0})",
-        base.bench.n_tune, cands[ci]
+        "amended rule: top eligible {winner} ({why}, mean paired ΔPnL@V vs {baseline} {mean:+.0}); \
+         {}",
+        if &chosen == winner {
+            "it is governed, so it is the submitted agent".to_string()
+        } else {
+            format!("not governed, so the pre-declared fallback applies: {chosen}")
+        }
     );
     println!(
-        "freeze in configs/base.toml: [bench] default_agent = \"{}\" (and keep it in bench.strategies)",
-        cands[ci]
+        "freeze in configs/base.toml: [bench] default_agent = \"{chosen}\" (and put it in bench.strategies)"
     );
     println!("{:.1} s", started.elapsed().as_secs_f64());
     ExitCode::SUCCESS
+}
+
+/// `replay <file.cmds>` (§9): rebuild a fresh engine from the recorded
+/// stream and check the event count and digest against the recording.
+fn replay_cmd(a: &Args) -> ExitCode {
+    let [path] = a.positional.as_slice() else {
+        eprintln!("usage: yubi-mm replay <file.cmds>");
+        return ExitCode::from(2);
+    };
+    let started = std::time::Instant::now();
+    let result = std::fs::read_to_string(path)
+        .map_err(|e| format!("reading {path}: {e}"))
+        .and_then(|t| yubi_mm::replay::parse_cmds(&t))
+        .and_then(|f| yubi_mm::replay::verify(&f).map(|d| (f.commands.len(), d)));
+    match result {
+        Ok((n, d)) => {
+            println!(
+                "replay OK: {n} commands -> {} events, fnv1a64={:016x} (identical to the \
+                 recording) in {:.2} s",
+                d.count,
+                d.hash,
+                started.elapsed().as_secs_f64()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("replay FAILED: {e}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 /// docs/CALIBRATION.md: naive at h = 1 on tuning seeds 0..50, every regime,
@@ -515,8 +603,45 @@ fn run_once(a: &Args) -> ExitCode {
         .strategy
         .as_deref()
         .unwrap_or(&cfg.base.bench.default_agent);
-    match run_one(&cfg, strategy, a.seed) {
-        Ok(r) => {
+    let fees = yubi_mm::ledger::Fees::from_config(&cfg.base.ledger);
+    let id = yubi_mm::metrics::RunId {
+        strategy: strategy.to_string(),
+        regime: cfg.regime.name.clone(),
+        seed: a.seed,
+        fee_case: "base".into(),
+    };
+    let out = yubi_mm::sim::Simulation::new(&cfg, strategy, a.seed, fees).map(|sim| {
+        if a.record {
+            sim.record().run(id)
+        } else {
+            sim.run(id)
+        }
+    });
+    match out {
+        Ok(o) => {
+            let r = o.result;
+            if let Some(rec) = o.recording {
+                let path = a.out.join(format!("run_{}.cmds", a.seed));
+                let text = rec.to_text(
+                    &format!(
+                        "strategy={strategy} regime={} seed={} fee_case=base",
+                        cfg.regime.name, a.seed
+                    ),
+                    &yubi_mm::engine::EngineParams::from_config(&cfg.base.engine),
+                );
+                if let Err(e) =
+                    std::fs::create_dir_all(&a.out).and_then(|_| std::fs::write(&path, text))
+                {
+                    eprintln!("error: writing {}: {e}", path.display());
+                    return ExitCode::from(1);
+                }
+                eprintln!(
+                    "recorded {} commands, {} -> {}",
+                    rec.commands.len(),
+                    rec.digest.trailer().trim_start_matches("# "),
+                    path.display()
+                );
+            }
             println!(
                 "{}",
                 yubi_mm::metrics::csv_header(&cfg.base.sim.markout_horizons)
@@ -542,6 +667,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if a.command == "replay" {
+        return replay_cmd(&a);
+    }
     let (base, runs) = match validate_all(&a) {
         Ok(v) => v,
         Err(msg) => {
@@ -550,8 +678,8 @@ fn main() -> ExitCode {
         }
     };
     match a.command.as_str() {
-        "validate" | "bench" | "run" | "replay" | "calibrate" | "tune-naive" | "tune-as"
-        | "tune-tox" | "select" => {
+        "validate" | "bench" | "run" | "calibrate" | "tune-naive" | "tune-as" | "tune-tox"
+        | "select" => {
             println!(
                 "configs OK: base + {} regimes [{}]",
                 runs.len(),

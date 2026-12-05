@@ -200,6 +200,55 @@ pub fn latency_csv(out: &BenchOutput) -> String {
     s
 }
 
+/// Decision-latency report (spec §8, M10): per strategy, over its runs
+/// (base fee case), the median of per-run p50, the median and max of per-run
+/// p99, and the overall max of `Agent::on_step` wall-clock time. Wall-clock,
+/// so not deterministic: kept out of results.csv and summary.md.
+pub fn latency_md(out: &BenchOutput, threads: usize) -> String {
+    let mut s = format!(
+        "# Strategy decision latency\n\n\
+         Wall-clock time of each `Agent::on_step` call (`std::time::Instant`, \
+         inside the simulator loop), base fee case, {} runs on {threads} threads. \
+         Per-run percentiles, then summarised over runs: pooled percentiles are \
+         not recoverable from per-run ones. Not deterministic: machine-dependent.\n\n\
+         | strategy | runs | calls | median p50 (µs) | median p99 (µs) | max p99 (µs) | max (µs) |\n\
+         |---|---|---|---|---|---|---|\n",
+        out.rows.iter().filter(|r| r.id.fee_case == "base").count()
+    );
+    let mut names: Vec<&str> = out.rows.iter().map(|r| r.id.strategy.as_str()).collect();
+    names.dedup();
+    names.sort_unstable();
+    names.dedup();
+    let med = |mut v: Vec<u64>| -> f64 {
+        v.sort_unstable();
+        if v.is_empty() {
+            f64::NAN
+        } else {
+            v[v.len() / 2] as f64 / 1e3
+        }
+    };
+    for name in names {
+        let ls: Vec<&LatencyStats> = out
+            .rows
+            .iter()
+            .zip(&out.latency)
+            .filter(|(r, _)| r.id.strategy == name && r.id.fee_case == "base")
+            .map(|(_, l)| l)
+            .collect();
+        let _ = writeln!(
+            s,
+            "| {name} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2} |",
+            ls.len(),
+            ls.iter().map(|l| l.calls).sum::<u64>(),
+            med(ls.iter().map(|l| l.p50_ns).collect()),
+            med(ls.iter().map(|l| l.p99_ns).collect()),
+            ls.iter().map(|l| l.p99_ns).max().unwrap_or(0) as f64 / 1e3,
+            ls.iter().map(|l| l.max_ns).max().unwrap_or(0) as f64 / 1e3,
+        );
+    }
+    s
+}
+
 // ---------------------------------------------------------------------------
 // Statistics
 // ---------------------------------------------------------------------------

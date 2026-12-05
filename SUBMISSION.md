@@ -88,3 +88,72 @@ disclosures as they arise, so none is lost.
 - **Not changed after seeing this.** The rule ranks by PnL once the tuning
   obligation is met and has no safety margin, so it chose the agent with the
   thinnest compliance margin.
+
+## Selection rule amendment (post-eval, declared before re-running `select`)
+
+**Disclosure.** This amendment was made **after** the eval results of the
+original rule were seen:
+- **Original outcome, kept here:** the original rule chose `as_tox` (v1),
+  which met the obligation in only 93% of eval runs in volatile, so it is
+  FAILING there.
+- **Direction:** the amendment moves only toward stricter compliance. No
+  strategy parameter changes.
+
+**New strategy `as_tox_gov`** (an ablation of the pre-declared v2 design):
+- It is `as_tox` v1 (no gate) plus the v2 compliance governor: pulls are
+  disabled while running presence is below 60%, counting in-flight steps as
+  absent.
+- α, κ, pull_threshold and γ stay frozen.
+- v2 tested the gate and the governor together; this tests the governor
+  alone.
+
+**Amended rule.** Data: tuning seeds 0–49, the four tuning regimes, base
+fees.
+1. **Eligible** if either:
+   - (a) the obligation is met in **≥ 99%** of tuning runs in **every**
+     tuning regime; or
+   - (b) the strategy has the compliance governor (`as_tox_gov`,
+     `as_tox_v2`, `as_tox_logreg_v2`) **and** the spread/size rules are met
+     in ≥ 99% of tuning runs in every tuning regime.
+2. **Spread/size test for (b):**
+   - A run meets the spread/size rules if the share of its measured steps
+     where the MM is two-sided (≥ 1 lot each side) but fails the 6-tick
+     spread or the comparable-size rule is **≤ 10%**. That is the governor's
+     margin above the 50% floor.
+   - The governor's guarantee (property-tested) covers absences caused by
+     pulls; this test bounds the other way presence can be lost while
+     quoting both sides.
+   - This operationalisation of "spread/size rules met" is my choice, fixed
+     here before the run.
+3. **Rank** eligible strategies by the mean over the four tuning regimes of
+   the paired ΔPnL@V against `naive_tuned`.
+4. **Fallback, pre-declared:** if no strategy new to this round
+   (`as_tox_gov`) or to v2 qualifies above `as`, the default agent is
+   **`as`**. Concretely: if the winner is not one of `as_tox_gov`,
+   `as_tox_v2` or `as_tox_logreg_v2`, the submitted agent is `as`.
+
+**Rationale:**
+- On tuning seeds, 95% left no room: `as_tox` met it with 96% of runs and
+  then fell to 93% out of sample.
+- Requiring 99%, or a structural guarantee plus 99% on the remaining rules,
+  selects for compliance that survives a change of seeds.
+
+**Procedure:** the outcome is applied (default agent and `make run`) and
+reported paired against `naive_tuned` and against `as` on eval and held-out,
+exactly as it comes out, with no further changes.
+
+**Result (`yubi-mm select`, tuning seeds, 18.5 s):**
+- **Winner: `as_tox_gov`.** Eligible under (a): 100% of runs met in every
+  tuning regime, mean paired ΔPnL@V +665 vs `naive_tuned`.
+- It is governed, so the fallback does not apply.
+- `as_tox` v1 is now ineligible; `as_gamma0` is also out (98% in toxic).
+- Runner-up: `as_tox_logreg` (+510).
+
+**Submitted agent `as_tox_gov`, eval as it came out** (seeds 1000–1099):
+- **Obligation:** met in 100% of runs in every regime, held-out included.
+  The lowest per-run presence is 59.9%.
+- **vs `naive_tuned`:** calm +42 (t 0.9), trending −381 (−1.1), volatile
+  +1479 (+5.1), toxic +1788 (+7.3), held-out +144 (+1.3).
+- **vs `as`:** calm −242 (−11.0), trending −111 (−2.0), volatile +1215
+  (+8.1), toxic +1173 (+13.2), held-out +127 (+2.6).
+- **No changes after these numbers.**

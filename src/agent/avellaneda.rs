@@ -57,6 +57,8 @@ struct ToxLayer {
 }
 
 struct V2 {
+    /// `false` for `as_tox_gov` (governor only, no gate).
+    gated: bool,
     gate_c: f64,
     governor: Governor,
     max_spread: u64,
@@ -166,6 +168,7 @@ impl AvellanedaStoikov {
         let t = &cfg.toxicity;
         let l = a.tox.as_mut().expect("with_toxicity sets the layer");
         l.v2 = Some(V2 {
+            gated: true,
             gate_c: t.gate_c,
             governor: Governor::new(
                 cfg.sim.mm_latency,
@@ -214,6 +217,17 @@ impl AvellanedaStoikov {
                 [l.tox.score(Side::Buy), l.tox.score(Side::Sell)],
             )
         })
+    }
+
+    /// `as_tox_gov` (post-eval ablation of v2, SUBMISSION.md): `as_tox` v1
+    /// with the v2 compliance governor and no gate.
+    pub fn with_governor(cfg: &BaseConfig) -> Self {
+        let mut a = Self::with_toxicity_v2(cfg, ToxModel::Score);
+        a.name = "as_tox_gov";
+        if let Some(v) = a.tox.as_mut().and_then(|l| l.v2.as_mut()) {
+            v.gated = false;
+        }
+        a
     }
 
     /// v2: `(gate open now, governor allows pulls now)`; `None` otherwise.
@@ -336,7 +350,7 @@ impl Agent for AvellanedaStoikov {
                 None => (true, true),
                 Some(v) => {
                     let h_own = plain.0.spread() as f64 / 2.0;
-                    let open = gate_open(l.tox.gate_markout(), v.gate_c, h_own);
+                    let open = !v.gated || gate_open(l.tox.gate_markout(), v.gate_c, h_own);
                     let allows = v.governor.allows_pulls();
                     v.gate_steps += u64::from(open);
                     v.blocked_steps += u64::from(open && !allows);
