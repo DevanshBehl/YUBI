@@ -7,7 +7,8 @@
 | **Institution** | Vellore Institute of Technology, Chennai |
 | **Roll Number** | 23BCE1334 |
 | **GitHub Repository** | [yubi-challenge-devansh-behl](https://github.com/DevanshBehl/yubi-challenge-devansh-behl) |
-| **Target Commit Hash** | `[TARGET COMMIT HASH]` |
+| **Target Commit Hash** | baade24ff4866d0af7cf4c7849dba28285c7de3a (code freeze) |
+
 ## 1. Problem Definition
 
 A market maker (MM) earns the spread from uninformed flow, loses to informed flow (adverse selection) and carries inventory risk. It must still quote under a MiFID II RTS 8-style obligation (EU market-making rules): two-sided, ≤ 6 ticks wide, comparable size, ≥ 50% of steps.
@@ -20,17 +21,17 @@ Each 0.1 s step: observe `MarketView` (never the true value V) → update σ, A,
 
 Operator: config → `make run` → report; `replay` any session.
 
-**Trade-off:** pulling cuts adverse selection but costs presence, so the governor caps it.
+**Trade-off:** pulling cuts adverse selection but costs presence; the governor caps it.
 
 ## 3. User Interface Design wherever applicable
 
-`docs/report.html` (self-contained, no scripts). Pre-declared jump (first ≥ 5σ after warmup, toxic, seed 1000):
+`docs/report.html` (self-contained). Pre-declared jump (first ≥ 5σ after warmup, toxic, seed 1000):
 
 ![Anatomy of a jump](docs/img/jump.svg)
 
 ## 4. System Architecture & Technical Approach
 
-**Formulation** (s mid, q inventory, τ time to flatten):
+**Formulation** (s mid, q inventory, τ time to flatten, γ risk aversion; r reservation price, δ total spread):
 - r = s − qγσ²τ; δ = γσ²τ + (2/γ)·ln(1 + γ/k).
 - Fills λ(δ) = A·e^(−kδ), estimated online from public trades, then own fills.
 - Toxicity = clipped mean of z-scored features (flow imbalance, order-flow imbalance, own markout, volatility ratio).
@@ -54,9 +55,9 @@ Operator: config → `make run` → report; `replay` any session.
 
 ## 6. Empirical Benchmarks & Performance Metrics
 
-**Environment:** 5,000-step sessions; eval seeds 1000–1099, tuning 0–49; taker fee 2 basis points, maker 0; four regimes plus held-out `heldout_flash`; calibrated to written targets with the naive MM only, before A–S existed (`docs/CALIBRATION.md`). Baseline: tuned Naive MM (`naive_tuned`)`, half-spread 2.5 ticks, tuned under the obligation.
+**Environment:** 5,000-step sessions; eval seeds 1000–1099, tuning 0–49; taker fee 2 basis points, maker 0; four regimes plus held-out `heldout_flash`; calibrated to written targets with the naive MM only, before A–S existed (`docs/CALIBRATION.md`). Baseline: Naive MM, half-spread 2.5 ticks tuned under the obligation (`naive_tuned`).
 
-**Results:** paired Δ PnL at V (t). Obligation met in 100% of eval runs in every regime.
+**Results:** paired Δ PnL at V in tick·lots (t). Obligation met in 100% of eval runs, every regime.
 
 | regime | vs Naive MM (tuned) | vs A–S (`as`) |
 |---|---|---|
@@ -66,10 +67,10 @@ Operator: config → `make run` → report; `replay` any session.
 | toxic | +1788 (7.3) | +1173 (13.2) |
 | held-out | +144 (1.3) | +127 (2.6) |
 
-- Held-out Sharpe at V: 0.97, vs A–S 0.71 and naive 0.39.
+- Held-out Sharpe at V: 0.97 (A–S 0.71, naive 0.39).
 - Shared market (late check): beats Naive MM everywhere (t 5.1–10.1), A–S in volatile (13.7), toxic (13.4), held-out (5.3).
-- Decision latency: median 0.33 µs, 99th-percentile 0.58 µs (2 virtual CPUs).
-- Cold `make run`, fresh continuous-integration runner: 49 s with pulls (gate 180 s).
+- Decision latency: median 0.33 µs, p99 0.58 µs (2 vCPUs).
+- Cold `make run`, fresh GitHub Actions runner: 50 s incl. image downloads (limit 180 s).
 
 **Limitations:** synthetic data; loses to A–S in calm and trending; selection rule amended post-eval; toxicity weight α at grid edge; own PnL falls under competition (toxic −604).
 
@@ -79,7 +80,7 @@ Operator: config → `make run` → report; `replay` any session.
 - Integer fixed-point over floats: exact, deterministic, but explicit scaling.
 - BTreeMap ladder over a tick-indexed array: O(log L), sparse-friendly; production: O(1) array over a bounded band.
 
-**Bottlenecks at 10×:** the simulator, not the agent (5,310 decisions ≈ 2 ms/session): shard sessions across machines; one `results.csv` writer: per-shard columnar output.
+**Bottlenecks at 10×:** simulation, not the agent (5,310 decisions ≈ 2 ms/session): shard across machines; single CSV writer: per-shard columnar output.
 
 **Production low-latency path:** zero-allocation hot path, pinned cores, busy-polling, kernel bypass.
 
@@ -88,7 +89,7 @@ Operator: config → `make run` → report; `replay` any session.
 **Tools:** Claude Code (Claude Opus 5.5), implementation; Claude chat, design review.
 
 **#3 Replace atomicity:** the AI's property suite accepted "original cancelled, then new order rejected"; a planted mutant passed.
-Fix: forbid that sequence; the mutant now fails five tests.
+Fix: forbid it; the mutant now fails five tests.
 
 **#10 z-score collapse:** own-markout variance decayed between fills, saturating the score; the kill switch latched at 0% presence.
 Fix: per-fill z-scores, clipped at ±3; kill input smoothed over 30 s.
