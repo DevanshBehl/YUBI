@@ -558,8 +558,35 @@ compile 8–9 s and bench 24.6 s, about 50 s in total.
 
 </details>
 
-**Final: 131 tests** (`cargo test --locked`), adding `competition.rs` and
-`report.rs`; CI runs them in 2 min 17 s (M10 commit). History:
+**Final: 132 tests** (`cargo test --locked`), adding `competition.rs` and
+`report.rs`. CI ran the M10 commit's 126 tests in 2 min 17 s.
+
+**Property tests:** 24, generating 6,936 cases per run:
+- `engine_props` 4 × 256;
+- `ledger_props` 5 × 256;
+- `replay` 2 × 256;
+- `risk_props` 512 op streams + 24 adversarial sessions;
+- `strategy_props` 6 × 512 + 1 × 256;
+- `toxicity_props` 4 × 64.
+
+**Mutation testing:** 58 bugs planted by hand across nine rounds, M2–M10.
+56 are caught; every one that first survived got a new or stronger test
+(AI_LOG #3, #7, #9, #11, #12). The other 2 cannot be caught: an equivalent
+mutant (FOK overcounting, M2) and a no-op (M9 v2).
+
+| round | planted | caught |
+|---|---|---|
+| M2 engine | 4 | 3 + 1 equivalent |
+| M3 engine follow-up | 3 | 3 |
+| M3 ledger | 4 | 4 |
+| M6 risk gate + simulator | 9 | 9 |
+| M7 strategy | 7 | 7 |
+| M8 traders and statistics | 10 | 10 |
+| M9 toxicity | 8 | 8 |
+| M9 v2 gate/governor | 6 | 5 + 1 no-op |
+| M10 replay + golden | 7 | 7 |
+
+History:
 `cargo test --locked`: 75 tests, about 13 s warm (the dev profile uses
 `opt-level = 1`; unoptimised, the 5,000-step sessions made it about 70 s),
 plus 15 s to compile from an empty target directory. M6: 75 tests in about

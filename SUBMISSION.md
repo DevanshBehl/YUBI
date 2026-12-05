@@ -6,83 +6,87 @@ Target Commit Hash: [TARGET COMMIT HASH]
 
 ## 1. Problem Definition
 
-**Summary.** The submitted market maker (MM) is A–S + toxicity + governor (`as_tox_gov`). Avellaneda–Stoikov (A–S) quoting controls inventory risk. A toxicity layer cuts adverse selection in toxic flow and generalises to the unseen flash crash. A governor guarantees MiFID II RTS 8-style (EU market-making rules) compliance by construction. Every selection used pre-declared rules on tuning seeds; post-eval changes are disclosed (`docs/DISCLOSURES.md`). Terms are defined in the [README glossary](README.md#glossary).
+A market maker (MM) earns the spread from uninformed flow, loses to informed flow (adverse selection) and carries inventory risk. It must still quote under a MiFID II RTS 8-style obligation (EU market-making rules): two-sided, ≤ 6 ticks wide, comparable size, ≥ 50% of steps.
 
-- **Task:** quote a limit-order book profitably against informed traders, snipers and momentum traders: two-sided, ≤ 6 ticks wide, comparable size, ≥ 50% of steps.
-- **Score:** profit and loss (PnL) marked at the hidden true value V ("PnL at V").
+**Summary.** Submitted agent: A–S + toxicity + governor (`as_tox_gov`). Avellaneda–Stoikov (A–S) controls inventory; a toxicity layer cuts adverse selection, generalising to an unseen flash crash; a governor guarantees the obligation. Pre-declared selection; post-eval changes disclosed (`docs/DISCLOSURES.md`). [Glossary](README.md#glossary).
 
 ## 2. Solution Approach with usecase
 
-1. `make run` runs 1,500 seeded sessions (5 regimes × 3 strategies × 100 seeds) and writes summary tables, a CSV and `report.html`.
-2. `run --record` / `replay` reproduce any session event by event.
+Each 0.1 s step: observe `MarketView` (never the true value V) → update σ, A, k → A–S reservation price and spread → toxicity layer widens, leans or pulls the threatened side → governor blocks pulls if presence < 60% → risk gate (worst-case inventory cap, kill switch) → post-only orders.
 
-**Trade-offs:** synthetic V over realism (exact PnL); paired seeds (tight confidence intervals); pulling costs presence, so the governor caps it.
+Operator: config → `make run` → report; `replay` any session.
+
+**Trade-off:** pulling cuts adverse selection but costs presence, so the governor caps it.
 
 ## 3. User Interface Design wherever applicable
 
-TOML config → one command → summary table and `report.html` (inline charts, no scripts; see `docs/report.html`). The jump below is chosen by a pre-declared rule: first ≥ 5σ jump after warmup, toxic, seed 1000.
+`docs/report.html` (self-contained, no scripts). Pre-declared jump (first ≥ 5σ after warmup, toxic, seed 1000):
 
 ![Anatomy of a jump](docs/img/jump.svg)
 
 ## 4. System Architecture & Technical Approach
 
-- **Simulator:** price-time priority on integer ticks; seeded random stream per participant; fixed latency; risk gate, kill switch.
-- **Agent:** A–S reservation price and spread, with online σ, A and k.
-  - **Toxicity layer:** clipped z-scores of order-flow imbalance, flow and own markout widen or pull the threatened side.
-  - **Governor:** pulls only while present / (measured + in-flight) ≥ 0.6.
-- **Hot path:** allocation-light Rust behind the `Agent` trait.
+**Formulation** (s mid, q inventory, τ time to flatten):
+- r = s − qγσ²τ; δ = γσ²τ + (2/γ)·ln(1 + γ/k).
+- Fills λ(δ) = A·e^(−kδ), estimated online from public trades, then own fills.
+- Toxicity = clipped mean of z-scored features (flow imbalance, order-flow imbalance, own markout, volatility ratio).
+- Governor: pulls allowed only while running presence ≥ 60%.
+- Profit and loss (PnL) at V = spread + adverse + inventory − fees, exact.
+
+**Structures:**
+- BTreeMap price ladder + time-ordered queue per level: price-time priority, O(log L).
+- u64 ticks/lots, integer cash: no float drift, exact fees.
+- ChaCha8 stream per participant: paired comparisons.
 
 ## 5. Invariants, Concurrency & Edge Conditions
 
-**Invariants (tested):** no crossed book; cash and inventory conserved; atomic Replace; exact integer fees; V invisible to agents; bit-identical across thread counts; governor presence floor.
+**Invariants (tested):** no crossed book; cash and inventory conserved; atomic Replace; exact fees; V hidden from agents; |inventory| ≤ 50 lots even if all open orders fill; presence floor.
 
-**Adversarial tests:** sniper, momentum ignition, flash crash, self-trade prevention (STP), risk-gate bypass, replay tampering.
+**Concurrency:** single-threaded deterministic engine per session; parallel only across sessions (scoped threads, no shared state); byte-identical for any thread count.
+
+**Adversarial tests:** one-sided flow, book sweep, 50σ jump, informed-only and sniper-only flow, zero liquidity, bad configs, replay tampering.
+
+**Evidence:** 132 tests; 24 property tests (6,936 cases per run); mutation testing: 58 planted bugs, 56 caught, 2 uncatchable (equivalent, no-op).
 
 ## 6. Empirical Benchmarks & Performance Metrics
 
-**Environment:** 5,000-step sessions (0.1 s steps); eval seeds 1000–1099, tuning 0–49; maker fee 0, taker 2 basis points; four tuning regimes plus held-out `heldout_flash`.
+**Environment:** 5,000-step sessions; eval seeds 1000–1099, tuning 0–49; taker fee 2 basis points, maker 0; four regimes plus held-out `heldout_flash`; calibrated to written targets with the naive MM only, before A–S existed (`docs/CALIBRATION.md`). Baseline: Naive MM (tuned baseline) (`naive_tuned`), half-spread 2.5 ticks, tuned under the obligation.
 
-**Results:** paired Δ PnL at V (t-statistic) against Naive MM (tuned baseline) (`naive_tuned`) and A–S (`as`).
+**Results:** paired Δ PnL at V (t). Obligation met in 100% of eval runs in every regime.
 
-| regime | vs Naive MM (tuned) | vs A–S | obligation met |
-|---|---|---|---|
-| calm | +42 (0.9) | −242 (−11.0) | 100% |
-| trending | −381 (−1.1) | −111 (−2.0) | 100% |
-| volatile | +1479 (5.1) | +1215 (8.1) | 100% |
-| toxic | +1788 (7.3) | +1173 (13.2) | 100% |
-| held-out | +144 (1.3) | +127 (2.6) | 100% |
+| regime | vs Naive MM (tuned) | vs A–S (`as`) |
+|---|---|---|
+| calm | +42 (0.9) | −242 (−11.0) |
+| trending | −381 (−1.1) | −111 (−2.0) |
+| volatile | +1479 (5.1) | +1215 (8.1) |
+| toxic | +1788 (7.3) | +1173 (13.2) |
+| held-out | +144 (1.3) | +127 (2.6) |
 
-**Performance:**
-- Decision latency: median 0.33 µs, 99th percentile 0.58 µs (2 virtual CPUs).
-- Continuous integration (fresh ubuntu-latest runner): cold `make run` 49 s including image pulls (gate 180 s); tests 2 min 17 s.
+- Held-out Sharpe at V: 0.97, vs A–S 0.71 and naive 0.39.
+- Shared market (late check): beats Naive MM everywhere (t 5.1–10.1), A–S in volatile (13.7), toxic (13.4), held-out (5.3).
+- Decision latency: median 0.33 µs, 99th-percentile 0.58 µs (2 virtual CPUs).
+- Cold `make run`, fresh continuous-integration runner: 49 s with pulls (gate 180 s).
 
-**Limitations:**
-- Synthetic data only.
-- Loses to A–S in calm and trending.
-- Selection rule amended after eval (disclosed).
-- Toxicity weight α at its grid edge.
-- Designed as the only MM. In a late shared-market check, compliance held and it still beat Naive MM everywhere and A–S in volatile, toxic and held-out (toxic +1359, t 13.4), but its own PnL fell in 4 of 5 regimes (toxic −604, t −10.4).
+**Limitations:** synthetic data; loses to A–S in calm and trending; selection rule amended post-eval; toxicity weight α at grid edge; own PnL falls under competition (toxic −604).
 
 ## 7. Trade-Off Analysis & Scalability Limits
 
-**Trade-offs:** per-step simulation over event time (deterministic, coarser); fixed weights over logistic regression (which lost under the rule).
+**Trade-offs:**
+- Integer fixed-point over floats: exact, deterministic, but explicit scaling.
+- BTreeMap ladder over a tick-indexed array: O(log L), sparse-friendly; production: O(1) array over a bounded band.
 
-**Bottlenecks at 10× scale:**
-- The simulator, not the agent: 5,310 decisions take ≈ 2 ms per session. Fix: shard sessions across machines; results are bit-identical per seed.
-- One `results.csv` writer. Fix: per-shard columnar output.
+**Bottlenecks at 10×:** the simulator, not the agent (5,310 decisions ≈ 2 ms/session): shard sessions across machines; one `results.csv` writer: per-shard columnar output.
 
 **Production low-latency path:** zero-allocation hot path, pinned cores, busy-polling, kernel bypass.
 
 ## 8. AI Assistance Audit Log (Mandatory)
 
-**Tools:** Claude Code (Claude Opus 5.5) for implementation; Claude (chat) for design review.
+**Tools:** Claude Code (Claude Opus 5.5), implementation; Claude chat, design review.
 
-**#3, Replace atomicity.**
-- **Flaw:** the AI's property suite accepted "original cancelled, new order rejected"; a planted mutant (STP check removed) passed all four property tests.
-- **Fix:** after the cancel, the new order must not be rejected; the mutant now fails five tests.
+**#3 Replace atomicity:** the AI's property suite accepted "original cancelled, then new order rejected"; a planted mutant passed.
+Fix: forbid that sequence; the mutant now fails five tests.
 
-**#10, z-score collapse.**
-- **Flaw:** the own-markout z-score variance decayed to zero between fills, so the score saturated; pulling stopped fills and froze it, latching the kill switch at 0% presence.
-- **Fix:** z-score per fill, clip at ±3, and feed the kill switch a 30 s exponentially weighted average. Applied before tuning.
+**#10 z-score collapse:** own-markout variance decayed between fills, saturating the score; the kill switch latched at 0% presence.
+Fix: per-fill z-scores, clipped at ±3; kill input smoothed over 30 s.
 
 **Other entries** (`AI_LOG.md`): #1, 2, 4–9, 11–13.
