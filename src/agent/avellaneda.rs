@@ -417,6 +417,7 @@ impl Agent for AvellanedaStoikov {
                 .tox
                 .as_ref()
                 .and_then(|l| l.v2.as_ref())
+                .filter(|v| v.gated)
                 .map_or(f64::NAN, |v| pct(v.gate_steps)),
             governor_pct: self
                 .tox

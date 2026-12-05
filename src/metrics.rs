@@ -138,6 +138,30 @@ impl MmTracker {
         }
     }
 
+    /// Markout vs V per lot at each horizon for another account's fills
+    /// `(step, bought, price, qty)`, on this session's V path (competing MMs).
+    pub fn v_markouts(&self, fills: &[(u64, bool, u64, u64)], horizons: &[u64]) -> Vec<f64> {
+        horizons
+            .iter()
+            .map(|&h| {
+                let (mut num, mut lots) = (0.0, 0u64);
+                for &(step, bought, price, qty) in fills {
+                    let t = (step + h) as usize;
+                    if t < self.v.len() {
+                        let sign = if bought { 1.0 } else { -1.0 };
+                        num += sign * (self.v[t] - price as f64) * qty as f64;
+                        lots += qty;
+                    }
+                }
+                if lots == 0 {
+                    f64::NAN
+                } else {
+                    num / lots as f64
+                }
+            })
+            .collect()
+    }
+
     fn max_drawdown(series: &[f64]) -> f64 {
         let (mut peak, mut dd) = (f64::NEG_INFINITY, 0.0f64);
         for &x in series {

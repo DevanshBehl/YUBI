@@ -13,7 +13,8 @@
 //! alone: every chart has a legend and direct labels, and every chart has a
 //! table view on the page.
 
-use crate::bench::{met_rate, paired, Ci};
+use crate::agent::display_name;
+use crate::bench::{competition_md, met_rate, paired, Ci, Competition};
 use crate::config::{BaseConfig, RunConfig};
 use crate::ledger::Fees;
 use crate::metrics::{RunId, RunResult};
@@ -33,9 +34,13 @@ main{max-width:1060px;margin:0 auto;padding:24px 20px 64px}
 h1{font-size:26px;margin:8px 0 4px}h2{font-size:20px;margin:36px 0 6px}h3{font-size:16px;margin:22px 0 6px}
 p,li{color:var(--text-primary);max-width:860px}.note{color:var(--text-secondary);font-size:13px}
 code{font:13px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--surface-2);padding:1px 4px;border-radius:4px}
-table{border-collapse:collapse;font-size:13px;margin:10px 0 18px;display:block;overflow-x:auto}
-th,td{padding:4px 10px;border-bottom:1px solid var(--grid);text-align:left;white-space:nowrap;font-variant-numeric:tabular-nums}
-th{color:var(--text-secondary);font-weight:600}
+.scroll{overflow-x:auto;margin:10px 0 18px;max-width:100%;border:1px solid var(--grid);border-radius:6px}
+table{border-collapse:separate;border-spacing:0;font-size:13px}
+th,td{padding:4px 10px;border-bottom:1px solid var(--grid);text-align:left;white-space:nowrap;font-variant-numeric:tabular-nums;background:var(--surface-1)}
+th{color:var(--text-secondary);font-weight:600;white-space:normal;min-width:5em;vertical-align:bottom}
+table.sticky th:nth-child(1),table.sticky td:nth-child(1){position:sticky;left:0;z-index:1;width:8em;min-width:8em;max-width:8em;white-space:normal}
+table.sticky th:nth-child(2),table.sticky td:nth-child(2){position:sticky;left:calc(8em + 20px);z-index:1;width:15em;min-width:15em;max-width:15em;white-space:normal;box-shadow:inset -1px 0 0 var(--axis)}
+dl.gloss{display:grid;grid-template-columns:max-content 1fr;gap:3px 14px;font-size:14px;max-width:900px}dl.gloss dt{font-weight:600}dl.gloss dd{margin:0}
 figure{margin:14px 0 8px}figcaption{color:var(--text-secondary);font-size:13px;max-width:860px}
 details{margin:6px 0 16px}summary{cursor:pointer;color:var(--text-secondary);font-size:13px}
 svg text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
@@ -62,6 +67,20 @@ fn esc(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+/// "Display name (<code>id</code>)" for a first mention in HTML.
+fn html_name_id(id: &str) -> String {
+    format!("{} (<code>{}</code>)", esc(&display_name(id)), esc(id))
+}
+
+/// Wrap a `<table>` body in a horizontal-scroll container. `sticky` pins the
+/// first two columns (regime, strategy) while the rest scroll.
+fn scroll_table(inner: &str, sticky: bool) -> String {
+    format!(
+        "<div class=\"scroll\"><table{}>{inner}</table></div>",
+        if sticky { " class=\"sticky\"" } else { "" }
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -316,7 +335,7 @@ fn jump_svg(
         w,
         h,
         title,
-        "V, mark mid and own quotes over ±30 steps around the first ≥5σ jump after warmup \
+        "V, market mid and own quotes over ±30 steps around the first ≥5σ jump after warmup \
          (pre-declared rule); one panel per strategy, same seed so the same exogenous events.",
         standalone,
     );
@@ -327,7 +346,7 @@ fn jump_svg(
     );
     let _ = write!(
         o,
-        r#"<text x="24" y="47" font-size="12" fill="var(--text-secondary)">First step after warmup with |ΔV| ≥ 5σ√dt (pre-declared): step {jump}, ΔV = {jump_size:+.1} ticks. Triangles: own fills (▲ bought, ▼ sold).</text>"#
+        r#"<text x="24" y="47" font-size="12" fill="var(--text-secondary)">First step after warmup with |ΔV| ≥ 5σ√dt (pre-declared): step {jump}, ΔV = {jump_size:+.1} ticks. Triangles: own fills (▲ bought, ▼ sold). Hover any line or fill for details.</text>"#
     );
     legend(
         &mut o,
@@ -335,9 +354,17 @@ fn jump_svg(
         72.0,
         &[
             ("V (hidden fundamental)", "var(--ink-v)", false),
-            ("mark mid", "var(--ink-mid)", true),
-            ("naive_tuned quotes", colour("naive_tuned"), false),
-            ("as_tox_gov quotes", colour("as_tox_gov"), false),
+            ("market mid", "var(--ink-mid)", true),
+            (
+                &format!("{} quotes", display_name("naive_tuned")),
+                colour("naive_tuned"),
+                false,
+            ),
+            (
+                &format!("{} quotes", display_name("as_tox_gov")),
+                colour("as_tox_gov"),
+                false,
+            ),
         ],
     );
     let gap = 84.0;
@@ -362,7 +389,7 @@ fn jump_svg(
             r#"<text x="{:.1}" y="{:.1}" font-size="13" font-weight="600" fill="var(--text-primary)" text-anchor="end">{}</text>"#,
             p.x0 + p.w,
             p.y0 - 8.0,
-            esc(name)
+            esc(&display_name(name))
         );
         let jx = p.x(0.0);
         let _ = write!(
@@ -378,19 +405,63 @@ fn jump_svg(
             win.iter().map(|s| (rel(s), f(s))).collect()
         };
         let col = colour(name);
+        // Own quotes: one path per contiguous run of steps with that side in
+        // the book. Each step's quote is drawn over [t, t + 1), and every run
+        // carries a tooltip, so even a one-step quote is visible and labelled.
+        for (side, get) in [
+            (
+                "bid",
+                (|s: &TraceStep| s.bid) as fn(&TraceStep) -> Option<u64>,
+            ),
+            ("ask", |s: &TraceStep| s.ask),
+        ] {
+            let mut k = 0;
+            while k < win.len() {
+                if get(&win[k]).is_none() {
+                    k += 1;
+                    continue;
+                }
+                let start = k;
+                while k < win.len() && get(&win[k]).is_some() {
+                    k += 1;
+                }
+                let run = &win[start..k];
+                let mut d = String::new();
+                for (j, st) in run.iter().enumerate() {
+                    let (x, y) = (p.x(rel(st)), p.y(get(st).unwrap() as f64));
+                    if j == 0 {
+                        let _ = write!(d, "M{x:.1},{y:.1}");
+                    } else {
+                        let _ = write!(d, "H{x:.1}V{y:.1}");
+                    }
+                }
+                let last = run.last().unwrap();
+                let end = (rel(last) + 1.0).min(p.xd.1);
+                let _ = write!(d, "H{:.1}", p.x(end));
+                let (lo_p, hi_p) = run
+                    .iter()
+                    .filter_map(get)
+                    .fold((u64::MAX, 0), |(a, b), x| (a.min(x), b.max(x)));
+                let prices = if lo_p == hi_p {
+                    format!("{lo_p}")
+                } else {
+                    format!("{lo_p}–{hi_p}")
+                };
+                let steps = if run.len() == 1 {
+                    format!("step {:+}", rel(&run[0]))
+                } else {
+                    format!("steps {:+} to {:+}", rel(&run[0]), rel(last))
+                };
+                let _ = write!(
+                    o,
+                    r#"<g><title>{}: best {side} {prices} at {steps} ({} step{})</title><path d="{d}" fill="none" stroke="{col}" stroke-width="2" stroke-linejoin="round"/><path d="{d}" fill="none" stroke="transparent" stroke-width="10"/></g>"#,
+                    esc(&display_name(name)),
+                    run.len(),
+                    if run.len() == 1 { "" } else { "s" }
+                );
+            }
+        }
         for (d, stroke, dash, sw) in [
-            (
-                p.path(&pts(&|s| s.bid.map_or(f64::NAN, |b| b as f64)), true),
-                col,
-                "",
-                2.0,
-            ),
-            (
-                p.path(&pts(&|s| s.ask.map_or(f64::NAN, |a| a as f64)), true),
-                col,
-                "",
-                2.0,
-            ),
             (
                 p.path(&pts(&|s| s.mark_mid), true),
                 "var(--ink-mid)",
@@ -428,7 +499,8 @@ fn jump_svg(
                     bought,
                     col,
                     &format!(
-                        "{name}: {} {q} @ {px} at step {:+} (V {:.1})",
+                        "{}: {} {q} @ {px} at step {:+} (V {:.1})",
+                        display_name(name),
                         if bought { "bought" } else { "sold" },
                         rel(s),
                         s.v
@@ -441,7 +513,7 @@ fn jump_svg(
         let pnl = win.last().map_or(0.0, |s| s.pnl_v) - win.first().map_or(0.0, |s| s.pnl_v);
         let _ = write!(
             o,
-            r#"<text x="{:.1}" y="{:.1}" font-size="12" fill="var(--text-secondary)">{n_fills} fills · inventory {inv0:+} → {inv1:+} · ΔPnL@V over window {pnl:+.0}</text>"#,
+            r#"<text x="{:.1}" y="{:.1}" font-size="12" fill="var(--text-secondary)">{n_fills} fills · inventory {inv0:+} → {inv1:+} lots · Δ PnL at V over the window {pnl:+.0}</text>"#,
             p.x0,
             p.y0 + p.h + 50.0
         );
@@ -479,7 +551,11 @@ fn results_svg(
     let pad = (hi - lo) * 0.06;
     let (w, row_h) = (1000.0, 46.0);
     let h = 100.0 + row_h * regimes.len() as f64 + 46.0;
-    let title = "Paired ΔPnL@V vs naive_tuned, eval seeds 1000–1099 (mean, 95% CI)";
+    let title = format!(
+        "Paired Δ PnL at true value V vs {}, eval seeds 1000–1099 (mean, 95% CI)",
+        display_name("naive_tuned")
+    );
+    let title = title.as_str();
     let mut o = svg_open(
         w,
         h,
@@ -492,7 +568,12 @@ fn results_svg(
         r#"<text x="24" y="28" font-size="16" font-weight="600" fill="var(--text-primary)">{}</text><text x="24" y="47" font-size="12" fill="var(--text-secondary)">Same seed, same exogenous flow; base fees; 100 sessions per cell. Held-out regime never used for any choice.</text>"#,
         esc(title)
     );
-    let items: Vec<(&str, &str, bool)> = series.iter().map(|s| (*s, colour(s), false)).collect();
+    let names: Vec<String> = series.iter().map(|s| display_name(s)).collect();
+    let items: Vec<(&str, &str, bool)> = series
+        .iter()
+        .zip(&names)
+        .map(|(s, n)| (n.as_str(), colour(s), false))
+        .collect();
     legend(&mut o, 24.0, 72.0, &items);
     let p = Panel {
         x0: 190.0,
@@ -520,9 +601,10 @@ fn results_svg(
     }
     let _ = write!(
         o,
-        r#"<text x="{:.1}" y="{:.1}" font-size="11" fill="var(--text-secondary)" text-anchor="middle">ΔPnL@V (ticks·lots), strategy − naive_tuned</text>"#,
+        r#"<text x="{:.1}" y="{:.1}" font-size="11" fill="var(--text-secondary)" text-anchor="middle">Δ PnL at V (ticks·lots): strategy − {}</text>"#,
         p.x0 + p.w / 2.0,
-        p.y0 + p.h + 31.0
+        p.y0 + p.h + 31.0,
+        esc(&display_name("naive_tuned"))
     );
     for (i, (reg, held)) in regimes.iter().enumerate() {
         let yc = p.y0 + row_h * (i as f64 + 0.5);
@@ -561,7 +643,8 @@ fn results_svg(
             );
             let _ = write!(
                 o,
-                r#"<g><title>{reg} · {st}: {:+.0} ± {:.0} (t {:+.2}, win {:.0}%)</title><line x1="{x1:.1}" x2="{x2:.1}" y1="{y:.1}" y2="{y:.1}" stroke="{col}" stroke-width="2" stroke-linecap="round"/><circle cx="{xm:.1}" cy="{y:.1}" r="4.5" fill="{col}" stroke="var(--surface-1)" stroke-width="2"/></g>"#,
+                r#"<g><title>{reg} · {}: {:+.0} ± {:.0} (t {:+.2}, win {:.0}%)</title><line x1="{x1:.1}" x2="{x2:.1}" y1="{y:.1}" y2="{y:.1}" stroke="{col}" stroke-width="2" stroke-linecap="round"/><circle cx="{xm:.1}" cy="{y:.1}" r="4.5" fill="{col}" stroke="var(--surface-1)" stroke-width="2"/></g>"#,
+                esc(&display_name(st)),
                 d.diff.mean,
                 d.diff.half,
                 d.t,
@@ -606,8 +689,12 @@ fn path_svg(
         r#"<text x="24" y="26" font-size="15" font-weight="600" fill="var(--text-primary)">{}</text>"#,
         esc(title)
     );
-    let items: Vec<(&str, &str, bool)> =
-        traces.iter().map(|(n, _)| (*n, colour(n), false)).collect();
+    let names: Vec<String> = traces.iter().map(|(n, _)| display_name(n)).collect();
+    let items: Vec<(&str, &str, bool)> = traces
+        .iter()
+        .zip(&names)
+        .map(|((n, _), d)| (d.as_str(), colour(n), false))
+        .collect();
     legend(&mut o, 24.0, 50.0, &items);
     let p = Panel {
         x0: 70.0,
@@ -638,18 +725,23 @@ fn path_svg(
             .collect();
         let _ = write!(
             o,
-            r#"<path d="{}" fill="none" stroke="{}" stroke-width="2" stroke-linejoin="round"/>"#,
+            r#"<path d="{}" fill="none" stroke="{}" stroke-width="2" stroke-linejoin="round"><title>{}</title></path>"#,
             p.path(&pts, false),
-            colour(name)
+            colour(name),
+            esc(&display_name(name))
         );
         if let Some(last) = tr.last() {
+            // Direct label: a swatch in the series colour, the value in text ink.
+            let y = p.y(f(last));
             let _ = write!(
                 o,
-                r#"<text x="{:.1}" y="{:.1}" font-size="11" fill="var(--text-secondary)">{} {:+.0}</text>"#,
-                p.x0 + p.w + 6.0,
-                p.y(f(last)) + 4.0,
-                esc(name),
-                f(last)
+                r#"<circle cx="{:.1}" cy="{y:.1}" r="4" fill="{}"/><text x="{:.1}" y="{:.1}" font-size="11" fill="var(--text-secondary)">{:+.0} at close<title>{}</title></text>"#,
+                p.x0 + p.w + 8.0,
+                colour(name),
+                p.x0 + p.w + 16.0,
+                y + 4.0,
+                f(last),
+                esc(&display_name(name))
             );
         }
     }
@@ -686,14 +778,19 @@ fn markout_svg(
     let n = regimes.len() as f64;
     let (w, h) = (1000.0, 300.0);
     let title =
-        "Mean markout vs V per lot at h = 1, 10, 50 steps (eval seeds; positive = the MM gained)";
+        "Mean markout vs V per lot, 1, 10 and 50 steps after each fill (eval seeds; positive = the market maker gained)";
     let mut o = svg_open(w, h, title, title, false);
     let _ = write!(
         o,
         r#"<text x="24" y="26" font-size="15" font-weight="600" fill="var(--text-primary)">{}</text>"#,
         esc(title)
     );
-    let items: Vec<(&str, &str, bool)> = series.iter().map(|s| (*s, colour(s), false)).collect();
+    let names: Vec<String> = series.iter().map(|s| display_name(s)).collect();
+    let items: Vec<(&str, &str, bool)> = series
+        .iter()
+        .zip(&names)
+        .map(|(s, n)| (n.as_str(), colour(s), false))
+        .collect();
     legend(&mut o, 24.0, 50.0, &items);
     let pw = (w - 70.0 - 20.0 - 24.0 * (n - 1.0)) / n;
     let lx = |hz: u64| (hz as f64).ln();
@@ -732,9 +829,10 @@ fn markout_svg(
         for &hz in horizons {
             let _ = write!(
                 o,
-                r#"<text x="{:.1}" y="{:.1}" font-size="11" fill="var(--text-secondary)" text-anchor="middle">h={hz}</text>"#,
+                r#"<text x="{:.1}" y="{:.1}" font-size="11" fill="var(--text-secondary)" text-anchor="middle">{hz} step{}</text>"#,
                 p.x(lx(hz)),
-                p.y0 + p.h + 15.0
+                p.y0 + p.h + 15.0,
+                if hz == 1 { "" } else { "s" }
             );
         }
         let _ = write!(
@@ -761,9 +859,10 @@ fn markout_svg(
             for (k, &(x, y)) in pts.iter().enumerate() {
                 let _ = write!(
                     o,
-                    r#"<circle cx="{:.1}" cy="{:.1}" r="4" fill="{col}" stroke="var(--surface-1)" stroke-width="2"><title>{reg} · {st} · h={}: {y:+.2} ticks/lot</title></circle>"#,
+                    r#"<circle cx="{:.1}" cy="{:.1}" r="4" fill="{col}" stroke="var(--surface-1)" stroke-width="2"><title>{reg} · {} · {} steps after the fill: {y:+.2} ticks/lot</title></circle>"#,
                     p.x(x),
                     p.y(y),
+                    esc(&display_name(st)),
                     horizons[k]
                 );
             }
@@ -814,22 +913,33 @@ pub fn md_to_html(md: &str) -> String {
     while i < lines.len() {
         let l = lines[i].trim_end();
         if l.starts_with('|') {
-            o.push_str("<table>");
+            let mut t = String::new();
+            let head: Vec<&str> = l
+                .trim()
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect();
+            // Pin regime + strategy (or market maker) columns while scrolling.
+            let sticky = head.len() > 4
+                && head[0] == "regime"
+                && matches!(head[1], "strategy" | "market maker");
             let mut first = true;
             while i < lines.len() && lines[i].starts_with('|') {
                 let row = lines[i].trim().trim_matches('|');
                 if !row.chars().all(|c| matches!(c, '-' | '|' | ':' | ' ')) {
                     let tag = if first { "th" } else { "td" };
-                    o.push_str("<tr>");
+                    t.push_str("<tr>");
                     for cell in row.split('|') {
-                        let _ = write!(o, "<{tag}>{}</{tag}>", inline_md(cell.trim()));
+                        let _ = write!(t, "<{tag}>{}</{tag}>", inline_md(cell.trim()));
                     }
-                    o.push_str("</tr>");
+                    t.push_str("</tr>");
                     first = false;
                 }
                 i += 1;
             }
-            o.push_str("</table>\n");
+            o.push_str(&scroll_table(&t, sticky));
+            o.push('\n');
             continue;
         }
         if let Some(h) = l.strip_prefix("### ") {
@@ -852,6 +962,23 @@ pub fn md_to_html(md: &str) -> String {
 // The page
 // ---------------------------------------------------------------------------
 
+/// Report and README glossary (kept in step with the README's).
+pub const GLOSSARY: &[(&str, &str)] = &[
+    ("V", "the hidden true (fundamental) value, a random walk with jumps; agents never see it"),
+    ("mid", "the midpoint of the visible best bid and ask (\"market mid\")"),
+    ("markout", "a fill's gain per lot after h steps: (reference − fill price) × side; negative = picked off"),
+    ("adverse selection", "losing to better-informed traders: fills just before the price moves against you"),
+    ("inventory skew", "shifting both quotes away from the side you are already long or short"),
+    ("γ", "A–S risk aversion: how strongly inventory skews the quotes"),
+    ("k", "A–S order-arrival decay: how fast fill probability falls with distance from the mid"),
+    ("obligation / presence", "quote both sides (≥ 1 lot, comparable size, ≤ 6 ticks wide) on ≥ 50% of steps; presence = % of steps that qualify"),
+    ("governor", "allows a toxicity pull only while presence stays ≥ 60%, counting in-flight steps as absent"),
+    ("tuning vs eval seeds", "parameters chosen on seeds 0–49 only; results reported on seeds 1000–1099"),
+    ("held-out regime", "heldout_flash, a flash crash never used for any choice"),
+    ("paired t-stat", "t-statistic of the per-seed difference between two strategies on the same seed"),
+    ("tick·lot", "PnL unit: one tick of price on one lot"),
+];
+
 pub struct Report {
     pub html: String,
     /// `(file name, standalone SVG)` for `out/img/`.
@@ -865,6 +992,7 @@ pub fn build(
     runs: &[RunConfig],
     rows: &[RunResult],
     summary_md: &str,
+    competition: Option<&Competition>,
 ) -> Result<Report, String> {
     let agent = base.bench.default_agent.as_str();
     let jump_cfg = runs
@@ -924,7 +1052,7 @@ pub fn build(
 
     // Obligation table (§7.1), base fees, eval seeds.
     let mut ob = String::from(
-        "<table><tr><th>regime</th><th>strategy</th><th>runs meeting the obligation</th><th>mean presence %</th><th>min presence %</th><th>size-fail %</th><th>spread-fail %</th><th>pulled %</th></tr>",
+        "<tr><th>regime</th><th>strategy</th><th>runs meeting the obligation</th><th>mean presence %</th><th>min presence %</th><th>% steps failing size rule</th><th>% steps failing spread rule</th><th>% steps with a side pulled</th></tr>",
     );
     for (reg, held) in &regimes {
         for st in &mk_series {
@@ -944,22 +1072,27 @@ pub fn build(
             let pulled = m(|r| r.agent.pulled_pct);
             let _ = write!(
                 ob,
-                "<tr><td>{}</td><td>{st}</td><td>{:.0}%</td><td>{:.1}</td><td>{minp:.1}</td><td>{:.2}</td><td>{:.2}</td><td>{}</td></tr>",
+                "<tr><td>{}</td><td>{}</td><td>{:.0}%</td><td>{:.1}</td><td>{minp:.1}</td><td>{:.2}</td><td>{:.2}</td><td>{}</td></tr>",
                 if *held { format!("<strong>{reg}</strong> (held-out)") } else { reg.clone() },
+                esc(&display_name(st)),
                 100.0 * met_rate(&g),
                 pres.mean,
                 m(|r| r.size_fail_pct),
                 m(|r| r.spread_fail_pct),
-                if pulled.is_finite() { format!("{pulled:.1}") } else { "–".into() }
+                if pulled.is_finite() { format!("{pulled:.1}") } else { "n/a (no toxicity layer)".into() }
             );
         }
     }
-    ob.push_str("</table>");
+    let ob = scroll_table(&ob, true);
 
     // Table view of the jump window.
-    let mut jt = String::from("<table><tr><th>step from jump</th><th>V</th><th>mark mid</th>");
+    let mut jt = String::from("<tr><th>step from jump</th><th>V</th><th>market mid</th>");
     for n in names {
-        let _ = write!(jt, "<th>{n} bid / ask</th><th>{n} fills</th>");
+        let d = esc(&display_name(n));
+        let _ = write!(
+            jt,
+            "<th>{d}: bid / ask</th><th>{d}: fills (+ bought, − sold, lots@price)</th>"
+        );
     }
     jt.push_str("</tr>");
     for t in jump.saturating_sub(30)..=jump + 30 {
@@ -989,7 +1122,88 @@ pub fn build(
         }
         jt.push_str("</tr>");
     }
-    jt.push_str("</table>");
+    let jt = scroll_table(&jt, false);
+
+    // Jump caption numbers: inventory at the window start and just before
+    // the jump, and how much of the window's PnL change that inventory
+    // explains when marked through the jump.
+    let caption: Vec<String> = traces
+        .iter()
+        .map(|(n, trc)| {
+            let w0 = &trc[jump.saturating_sub(30)];
+            let pre = trc[jump - 1].inventory;
+            let w1 = &trc[(jump + 30).min(trc.len() - 1)];
+            let dp = w1.pnl_v - w0.pnl_v;
+            let carried = pre as f64 * jump_size;
+            let bought_after: i64 = trc[jump..=(jump + 30).min(trc.len() - 1)]
+                .iter()
+                .flat_map(|s| s.fills.iter())
+                .map(|&(b, _, q)| if b { q as i64 } else { -(q as i64) })
+                .sum();
+            let flow = if bought_after > 0 {
+                format!("then bought a net {bought_after} lots on the way down")
+            } else if bought_after < 0 {
+                format!("then sold a net {} lots on the way down", -bought_after)
+            } else {
+                "then traded flat".to_string()
+            };
+            if pre == 0 {
+                return format!(
+                    "<strong>{}</strong> starts the window with {:+} lots and holds none into the \
+                     jump, so the move costs it nothing directly; it {flow} (inventory {:+} → {:+}), \
+                     and its PnL at V changes by {dp:+.0} over the window.",
+                    html_name_id(n),
+                    w0.inventory,
+                    w0.inventory,
+                    w1.inventory
+                );
+            }
+            format!(
+                "<strong>{}</strong> starts the window with {:+} lots and holds {pre:+} into the \
+                 jump. Marked through the {:+.1}-tick move, that inventory costs ≈ {pre:+} × {:.1} = \
+                 {carried:+.0} of its {dp:+.0} change in PnL at V over the window; it {flow} \
+                 (inventory {:+} at the window start → {pre:+} at the jump → {:+} at the end).",
+                html_name_id(n),
+                w0.inventory,
+                jump_size,
+                jump_size.abs(),
+                w0.inventory,
+                w1.inventory
+            )
+        })
+        .collect();
+
+    let glossary = GLOSSARY
+        .iter()
+        .map(|(t, d)| format!("<dt>{t}</dt><dd>{d}</dd>"))
+        .collect::<String>();
+    let strategies = mk_series
+        .iter()
+        .map(|s| html_name_id(s))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let comp_html = match competition {
+        Some(c) => {
+            let md = competition_md(c);
+            // Drop the document title and the "generated" line; keep the rest.
+            let body = md
+                .lines()
+                .skip_while(|l| !l.starts_with("MM = market maker"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "<p>Added in the final round, after the agent was selected, as a late robustness \
+                 check; nothing was tuned on it. Computed by <code>make bench-full</code> \
+                 (also in <code>docs/RESULTS_COMPETITION.md</code>).</p>{}",
+                md_to_html(&body)
+            )
+        }
+        None => "<p class=\"note\">Computed only by <code>make bench-full</code> (1,000 extra \
+                 sessions); this <code>make run</code> report omits it. The committed \
+                 <code>docs/report.html</code> includes it, as does \
+                 <code>docs/RESULTS_COMPETITION.md</code>.</p>"
+            .to_string(),
+    };
 
     let mut html = String::new();
     let _ = write!(
@@ -998,23 +1212,29 @@ pub fn build(
     );
     let _ = write!(
         html,
-        "<h1>yubi-mm bench report</h1><p class=\"note\">Written by <code>yubi-mm bench</code> from the same runs as <code>results.csv</code> and <code>summary.md</code>. Self-contained: inline SVG, no scripts. Hover a mark for its value. Submitted agent: <code>{agent}</code>; baseline: <code>naive_tuned</code>.</p>"
+        "<h1>yubi-mm bench report</h1><p class=\"note\">Written by <code>yubi-mm bench</code> from the same runs as <code>results.csv</code> and <code>summary.md</code> (eval seeds {}–{}, base fees). Self-contained: inline SVG, no scripts. Hover a mark for its value; wide tables scroll sideways with the regime and strategy columns pinned.</p><p>A market maker (MM) quotes both sides of the book. Strategies shown: {strategies}. The submitted agent is {}; the baseline for paired comparisons is {}.</p>\
+         <h2>Glossary</h2><dl class=\"gloss\">{glossary}</dl>",
+        base.bench.eval_seed_start,
+        base.bench.eval_seed_start + base.bench.n_eval - 1,
+        html_name_id(agent),
+        html_name_id("naive_tuned"),
     );
     let _ = write!(
         html,
-        "<h2>Anatomy of a jump</h2><p>Chosen by the rule declared in spec §8 before this report existed: eval seed 1000 of the toxic regime, the <strong>first</strong> step after the longest possible warmup (step {}) where |ΔV| ≥ 5σ√dt = {:.2} ticks. Found at step {jump} (ΔV {jump_size:+.1} ticks). Both runs share the seed, so V and every exogenous trader's random stream are identical; the book differs because each MM's quotes change what the others trade against.</p><figure>{jump_inline}<figcaption>Step lines are each MM's best resting bid and ask; gaps are steps with that side out of the book (pulled or in flight). The mid is the book's, which the MM sees; V is hidden from it.</figcaption></figure><details><summary>Table view: the 61 steps</summary>{jt}</details>",
+        "<h2>Anatomy of a jump</h2><p>Chosen by the rule declared in spec §8 before this report existed: eval seed 1000 of the toxic regime, the <strong>first</strong> step after the longest possible warmup (step {}) where |ΔV| ≥ 5σ√dt = {:.2} ticks. Found at step {jump} (ΔV {jump_size:+.1} ticks). Both runs share the seed, so V and every exogenous trader's random stream are identical; the book differs because each MM's quotes change what the others trade against.</p><figure>{jump_inline}<figcaption><p>{}</p><p>Step lines are each MM's best resting bid and ask, each held for its whole step; gaps are steps with that side out of the book (pulled, filled, or a replacement in flight). The mid is the visible book's, which the MM sees; V is hidden from it.</p></figcaption></figure><details><summary>Table view: the 61 steps</summary>{jt}</details>",
         base.sim.open_step + base.sim.warmup_max_steps,
-        5.0 * jump_cfg.regime.fundamental.sigma * base.sim.dt.sqrt()
+        5.0 * jump_cfg.regime.fundamental.sigma * base.sim.dt.sqrt(),
+        caption.join("</p><p>")
     );
     let _ = write!(
         html,
-        "<h2>The same two sessions, end to end</h2>{}{}<p class=\"note\">Toxic regime, eval seed 1000, from Open. The dashed line marks the jump above.</p>",
-        path_svg("PnL@V (cash + inventory × V, ticks·lots)", "PnL@V", &act, |s| s.pnl_v, jump),
+        "<h2>The same two sessions, end to end</h2>{}{}<p class=\"note\">Toxic regime, eval seed 1000, from the open (step {open}). The dashed line marks the jump above.</p>",
+        path_svg("PnL at true value V (cash + inventory × V, ticks·lots)", "PnL at V", &act, |s| s.pnl_v, jump),
         path_svg("Inventory (lots)", "lots", &act, |s| s.inventory as f64, jump)
     );
     let _ = write!(
         html,
-        "<h2>Results</h2><figure>{results_inline}<figcaption>Paired by seed against the tuned naive baseline; whiskers are 95% t-intervals of the paired difference. Exact values in the tables below.</figcaption></figure><h3>Markouts</h3>{}<p class=\"note\">Mean over fills whose horizon matured before close, then over sessions. Against V the curves are nearly flat: V is a martingale (plus drift in trending), so a fill's markout against V is almost fully known at the fill; the level, not the slope, is the adverse-selection signal. Table view: the markout columns of the summary table below.</p>",
+        "<h2>Results</h2><figure>{results_inline}<figcaption>Paired by seed against the tuned naive baseline; whiskers are 95% t-intervals of the paired difference. Exact values in the tables below.</figcaption></figure><h3>Markouts</h3>{}<p class=\"note\">Mean over fills whose horizon matured before close, then over sessions. Against V the curves are nearly flat: V is a martingale (plus drift in trending), so a fill's markout against V is almost fully known at the fill; the level, not the slope, is the adverse-selection signal. Table view: the markout columns of the summary tables below.</p>",
         markout_svg(rows, &regimes, &mk_series, &base.sim.markout_horizons)
     );
     let _ = write!(
@@ -1023,6 +1243,10 @@ pub fn build(
         base.obligation.max_spread_ticks,
         100.0 * base.obligation.min_presence,
         100.0 * base.obligation.min_met_rate
+    );
+    let _ = write!(
+        html,
+        "<h2>Competing market makers (late robustness check)</h2>{comp_html}"
     );
     let _ = write!(html, "<h2>Full summary</h2>{}", md_to_html(summary_md));
     html.push_str("</main></body></html>\n");

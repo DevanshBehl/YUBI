@@ -900,16 +900,17 @@ impl BaseConfig {
     }
 
     /// Session phase boundaries, for the summary header.
+    /// Session phases as inclusive step ranges (`a–b`).
     pub fn session_header(&self) -> String {
         let s = &self.sim;
         format!(
-            "session: PreOpen 0..{} | PostOnly {}..{} | Open {}..{} (warmup >= {} steps and >= {} \
-             public trades, at most {} steps; flatten from {}) | Closed {}",
+            "session (steps, inclusive): pre-open 0–{} | post-only {}–{} | open {}–{} (warmup ≥ {} \
+             steps and ≥ {} public trades, at most {} steps; flatten from step {}) | closed at {}",
+            s.post_only_step - 1,
             s.post_only_step,
-            s.post_only_step,
+            s.open_step - 1,
             s.open_step,
-            s.open_step,
-            s.close_step,
+            s.close_step - 1,
             s.warmup_steps,
             s.warmup_min_trades,
             s.warmup_max_steps,

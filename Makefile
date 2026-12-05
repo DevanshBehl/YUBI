@@ -14,6 +14,9 @@ test:
 
 bench-full:
 	cargo run --release --locked -- bench --config-dir configs --out out-full --full --fees-report docs/RESULTS_FEES.md --competition-report docs/RESULTS_COMPETITION.md
+	mkdir -p docs/img
+	cp out-full/report.html docs/report.html
+	cp out-full/img/jump.svg out-full/img/results.svg docs/img/
 
 run-local:
 	cargo run --release --locked -- bench --config-dir configs --out out

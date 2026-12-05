@@ -182,8 +182,56 @@ fn bench(a: &Args, base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
         eprintln!("error: cannot write {}: {e}", a.out.display());
         return ExitCode::from(1);
     }
+    // Competing-MM check (bench-full only), before the report so it can show it.
+    let comp = if a.full {
+        let started = std::time::Instant::now();
+        let comp = yubi_mm::bench::run_competition(base, runs, &seeds, base.bench.threads);
+        let md = yubi_mm::bench::competition_md(&comp);
+        let mut res = std::fs::create_dir_all(&a.out)
+            .and_then(|_| std::fs::write(a.out.join("competition.md"), &md));
+        if let (Ok(()), Some(p)) = (&res, &a.competition_report) {
+            res = std::fs::write(p, &md);
+        }
+        if let Err(e) = res {
+            eprintln!("error: cannot write the competition report: {e}");
+            return ExitCode::from(1);
+        }
+        println!(
+            "competing-MM check: {} paired sessions in {:.1} s -> {}/competition.md",
+            2 * runs.len() * seeds.len(),
+            started.elapsed().as_secs_f64(),
+            a.out.display()
+        );
+        Some(comp)
+    } else {
+        None
+    };
+    // The report always covers the default bench (`bench.strategies`, base
+    // fees), so `make run` and `make bench-full` show identical numbers; the
+    // full run adds the competing-MM section.
+    let default_rows: Vec<yubi_mm::metrics::RunResult> = out
+        .rows
+        .iter()
+        .filter(|r| r.id.fee_case == "base" && base.bench.strategies.contains(&r.id.strategy))
+        .cloned()
+        .collect();
+    let default_summary = if a.full {
+        summary_md(
+            &SummaryInput {
+                base,
+                configs: runs,
+                strategies: &base.bench.strategies,
+                skipped: &[],
+                seeds: &seeds,
+                fee_cases: &fee_names[..1],
+            },
+            &default_rows,
+        )
+    } else {
+        summary.clone()
+    };
     // report.html + standalone charts (final round).
-    match yubi_mm::report::build(base, runs, &out.rows, &summary) {
+    match yubi_mm::report::build(base, runs, &default_rows, &default_summary, comp.as_ref()) {
         Ok(rep) => {
             let img = a.out.join("img");
             let res = std::fs::create_dir_all(&img)
@@ -218,26 +266,6 @@ fn bench(a: &Args, base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    if a.full {
-        let seeds: Vec<u64> =
-            (base.bench.eval_seed_start..base.bench.eval_seed_start + base.bench.n_eval).collect();
-        let started = std::time::Instant::now();
-        let md = yubi_mm::bench::competition_md(base, runs, &seeds, base.bench.threads);
-        let mut res = std::fs::write(a.out.join("competition.md"), &md);
-        if let (Ok(()), Some(p)) = (&res, &a.competition_report) {
-            res = std::fs::write(p, &md);
-        }
-        if let Err(e) = res {
-            eprintln!("error: cannot write the competition report: {e}");
-            return ExitCode::from(1);
-        }
-        println!(
-            "competing-MM check: {} paired sessions in {:.1} s -> {}/competition.md",
-            2 * runs.len() * seeds.len(),
-            started.elapsed().as_secs_f64(),
-            a.out.display()
-        );
-    }
     print!("\n{summary}");
     let timeouts = out.rows.iter().filter(|r| r.env.warmup_timeout).count();
     if timeouts > 0 {
@@ -259,8 +287,8 @@ fn tune(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
     let started = std::time::Instant::now();
     let r = tune_naive(&tuning, &base.naive.tune_grid, &seeds, base.bench.threads);
     println!(
-        "naive PnL@V (mean ± 95% CI) on tuning seeds 0..{}, base fees; held-out regime excluded\n",
-        base.bench.n_tune
+        "naive PnL@V (mean ± 95% CI) on tuning seeds 0–{}, base fees; held-out regime excluded\n",
+        base.bench.n_tune - 1
     );
     print!("{}", r.table);
     println!(
@@ -318,8 +346,8 @@ fn tune_as(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
         break r;
     };
     println!(
-        "\nA–S PnL@V (mean ± 95% CI) on tuning seeds 0..{}, base fees; held-out regime excluded\n",
-        base.bench.n_tune
+        "\nA–S PnL@V (mean ± 95% CI) on tuning seeds 0–{}, base fees; held-out regime excluded\n",
+        base.bench.n_tune - 1
     );
     print!("{}", r.table);
     println!(
@@ -416,9 +444,10 @@ fn tune_tox(base: &BaseConfig, runs: &[RunConfig]) -> ExitCode {
         },
     );
     println!(
-        "as_tox PnL@V (mean ± 95% CI) on tuning seeds 0..{}, base fees, gamma = {} (frozen); \
+        "as_tox PnL@V (mean ± 95% CI) on tuning seeds 0–{}, base fees, gamma = {} (frozen); \
          held-out regime excluded\n",
-        base.bench.n_tune, base.avellaneda.gamma
+        base.bench.n_tune - 1,
+        base.avellaneda.gamma
     );
     print!("{}", r.table);
     let b = &grid[r.best];
@@ -606,12 +635,12 @@ fn replay_cmd(a: &Args) -> ExitCode {
     }
 }
 
-/// docs/CALIBRATION.md: naive at h = 1 on tuning seeds 0..50, every regime,
+/// docs/CALIBRATION.md: naive at h = 1 on tuning seeds 0–49, every regime,
 /// plus the two sanity variants. Prints a markdown table.
 fn calibrate(runs: &[RunConfig]) -> ExitCode {
     let seeds: Vec<u64> = (0..50).collect();
     let started = std::time::Instant::now();
-    println!("naive h = 1, tuning seeds 0..50\n");
+    println!("naive h = 1, tuning seeds 0–49\n");
     println!("{}", yubi_mm::bench::calibration_header());
     for r in runs {
         let mut c = r.clone();
@@ -746,13 +775,13 @@ fn main() -> ExitCode {
                 println!("{l}");
             }
             println!(
-                "bench plan: {} strategies x {} regimes x {} eval seeds ({}..{}), base fees \
+                "bench plan: {} strategies x {} regimes x {} eval seeds ({}–{}), base fees \
                  (bench --full: {} fee schedules)",
                 base.bench.strategies.len(),
                 runs.len(),
                 base.bench.n_eval,
                 base.bench.eval_seed_start,
-                base.bench.eval_seed_start + base.bench.n_eval,
+                base.bench.eval_seed_start + base.bench.n_eval - 1,
                 1 + base.bench.fee_cases.len()
             );
             match a.command.as_str() {

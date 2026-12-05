@@ -237,7 +237,8 @@ pub fn latency_md(out: &BenchOutput, threads: usize) -> String {
             .collect();
         let _ = writeln!(
             s,
-            "| {name} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2} |",
+            "| {} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2} |",
+            crate::agent::display_with_id(name),
             ls.len(),
             ls.iter().map(|l| l.calls).sum::<u64>(),
             med(ls.iter().map(|l| l.p50_ns).collect()),
@@ -252,12 +253,123 @@ pub fn latency_md(out: &BenchOutput, threads: usize) -> String {
 /// Competing market makers (bench-full only, late robustness check):
 /// `bench.default_agent` in the same market as `bench.competitors`, eval
 /// seeds, base fees, every regime; paired against its single-MM run.
-pub fn competition_md(
+/// One shared-market session and its single-MM twin (same seed).
+pub struct CompRow {
+    pub regime: String,
+    pub heldout: bool,
+    pub seed: u64,
+    /// The default agent alone (the ordinary bench run).
+    pub single: RunResult,
+    /// The default agent with the competitors in the same market.
+    pub multi: RunResult,
+    /// The competitors' results in that market (`bench.competitors` order).
+    pub comps: Vec<crate::sim::CompetitorResult>,
+}
+
+/// The competing-MM check (late robustness check, `make bench-full`).
+pub struct Competition {
+    pub agent: String,
+    pub competitors: Vec<String>,
+    pub seeds: Vec<u64>,
+    pub horizons: Vec<u64>,
+    /// Regimes in config order: `(name, held-out)`.
+    pub regimes: Vec<(String, bool)>,
+    pub rows: Vec<CompRow>,
+}
+
+/// Per-regime head-to-head numbers for one MM in the shared market.
+pub struct MmLine {
+    pub strategy: String,
+    pub pnl_v: Ci,
+    /// Share of all MM volume in the shared market (0–1).
+    pub share: f64,
+    pub markout_v: Vec<f64>,
+}
+
+impl Competition {
+    pub fn regime_rows(&self, regime: &str) -> Vec<&CompRow> {
+        self.rows.iter().filter(|r| r.regime == regime).collect()
+    }
+
+    /// `(seed, PnL at V)` of `strategy` in the shared market.
+    pub fn pnl_series(&self, regime: &str, strategy: &str) -> Vec<(u64, f64)> {
+        self.regime_rows(regime)
+            .iter()
+            .map(|r| {
+                let v = if strategy == self.agent {
+                    r.multi.pnl_v
+                } else {
+                    r.comps
+                        .iter()
+                        .find(|c| c.strategy == strategy)
+                        .map_or(f64::NAN, |c| c.pnl_v)
+                };
+                (r.seed, v)
+            })
+            .collect()
+    }
+
+    /// Every MM's line in the shared market (agent first).
+    pub fn lines(&self, regime: &str) -> Vec<MmLine> {
+        let g = self.regime_rows(regime);
+        let total: Vec<f64> = g
+            .iter()
+            .map(|r| {
+                (r.multi.maker_qty + r.multi.taker_qty) as f64
+                    + r.comps.iter().map(|c| c.qty as f64).sum::<f64>()
+            })
+            .collect();
+        let mean_share = |own: &dyn Fn(&CompRow) -> f64| -> f64 {
+            let xs: Vec<f64> = g
+                .iter()
+                .zip(&total)
+                .filter(|(_, t)| **t > 0.0)
+                .map(|(r, t)| own(r) / t)
+                .collect();
+            xs.iter().sum::<f64>() / xs.len().max(1) as f64
+        };
+        let mean_mk = |f: &dyn Fn(&CompRow) -> f64| -> f64 {
+            let xs: Vec<f64> = g.iter().map(|r| f(r)).filter(|x| x.is_finite()).collect();
+            xs.iter().sum::<f64>() / xs.len().max(1) as f64
+        };
+        let mut out = vec![MmLine {
+            strategy: self.agent.clone(),
+            pnl_v: Ci::of(g.iter().map(|r| r.multi.pnl_v)),
+            share: mean_share(&|r| (r.multi.maker_qty + r.multi.taker_qty) as f64),
+            markout_v: (0..self.horizons.len())
+                .map(|k| mean_mk(&|r| r.multi.markout_v[k]))
+                .collect(),
+        }];
+        for (j, c) in self.competitors.iter().enumerate() {
+            out.push(MmLine {
+                strategy: c.clone(),
+                pnl_v: Ci::of(g.iter().map(|r| r.comps[j].pnl_v)),
+                share: mean_share(&|r| r.comps[j].qty as f64),
+                markout_v: (0..self.horizons.len())
+                    .map(|k| mean_mk(&|r| r.comps[j].markout_v[k]))
+                    .collect(),
+            });
+        }
+        out
+    }
+
+    /// Agent − `other` in the shared market, paired by seed.
+    pub fn head_to_head(&self, regime: &str, other: &str) -> Paired {
+        paired(
+            &self.pnl_series(regime, &self.agent),
+            &self.pnl_series(regime, other),
+        )
+    }
+}
+
+/// Run the competing-MM check: for every regime and seed, the default agent
+/// alone and with `bench.competitors` in the same market.
+pub fn run_competition(
     base: &BaseConfig,
     runs: &[RunConfig],
     seeds: &[u64],
     threads: usize,
-) -> String {
+) -> Competition {
     let agent = &base.bench.default_agent;
     let comps = &base.bench.competitors;
     let mut jobs = Vec::new();
@@ -266,14 +378,7 @@ pub fn competition_md(
             jobs.push((rc, s));
         }
     }
-    struct Pair {
-        regime: String,
-        seed: u64,
-        single: RunResult,
-        multi: RunResult,
-        share: f64,
-    }
-    let pairs = par_map(&jobs, threads, |&(rc, seed)| {
+    let rows = par_map(&jobs, threads, |&(rc, seed)| {
         let fees = Fees::from_config(&rc.base.ledger);
         let id = RunId {
             strategy: agent.clone(),
@@ -290,70 +395,164 @@ pub fn competition_md(
             sim.add_competitor(build_strategy(c, &rc.base).expect("validated"));
         }
         let out = sim.run(id);
-        let own = (out.result.maker_qty + out.result.taker_qty) as f64;
-        let all = own + out.competitor_qty.iter().sum::<u64>() as f64;
-        Pair {
+        CompRow {
             regime: rc.regime.name.clone(),
+            heldout: rc.regime.heldout,
             seed,
             single,
             multi: out.result,
-            share: if all > 0.0 { own / all } else { f64::NAN },
+            comps: out.competitors,
         }
     });
-    let h = &base.sim.markout_horizons;
+    Competition {
+        agent: agent.clone(),
+        competitors: comps.clone(),
+        seeds: seeds.to_vec(),
+        horizons: base.sim.markout_horizons.clone(),
+        regimes: runs
+            .iter()
+            .map(|r| (r.regime.name.clone(), r.regime.heldout))
+            .collect(),
+        rows,
+    }
+}
+
+fn steps(n: u64) -> String {
+    format!("{n} step{}", if n == 1 { "" } else { "s" })
+}
+
+/// `docs/RESULTS_COMPETITION.md`.
+pub fn competition_md(c: &Competition) -> String {
+    use crate::agent::{display_name, display_with_id};
+    let agent = &c.agent;
+    let h = &c.horizons;
+    let regime_label = |name: &str, held: bool| {
+        if held {
+            format!("**{name}** (held-out)")
+        } else {
+            name.to_string()
+        }
+    };
     let mut o = format!(
         "# Competing market makers (late robustness check, `make bench-full`)\n\n\
          Generated by `yubi-mm bench --full`; do not edit by hand. Added in the final \
          round, after the agent was selected; nothing was tuned on it.\n\n\
-         `{agent}` trades in the same market as {} (each with its own risk gate and \
-         kill switch, same latency and warmup), eval seeds {}..{}, base fees. Paired \
-         against `{agent}`'s single-MM run of the same seed. The V path and every \
-         exogenous trader's RNG stream are identical; the shuffle order within a step \
-         is not (more participants), so the pairing is close but not exact.\n\n\
-         | regime | ΔPnL@V vs single-MM (t, win) | PnL@V single → competing | share of MM volume | \
-         obligation met single → competing | presence % single → competing |",
-        comps
+         MM = market maker. The submitted agent, {}, trades in the same market as {} \
+         (each a full MM with its own risk gate and kill switch, same latency and \
+         warmup). Eval seeds {}–{}, base fees, 100 seeds per regime. PnL at V = cash + \
+         inventory × the hidden true value V at close (ticks·lots); t = paired \
+         t-statistic; win = share of seeds where the first-named MM did better.\n\n",
+        display_with_id(agent),
+        c.competitors
             .iter()
-            .map(|c| format!("`{c}`"))
+            .map(|x| display_with_id(x))
             .collect::<Vec<_>>()
             .join(" and "),
-        seeds.first().copied().unwrap_or(0),
-        seeds.last().map_or(0, |s| s + 1),
+        c.seeds.first().copied().unwrap_or(0),
+        c.seeds.last().copied().unwrap_or(0),
+    );
+
+    // 1. Head-to-head inside the shared market.
+    let _ = write!(
+        o,
+        "## Head-to-head in the same shared-market runs\n\n\
+         Same sessions, so the same V path, flow and book for every MM; paired by seed.\n\n\
+         | regime |"
+    );
+    for x in &c.competitors {
+        let _ = write!(
+            o,
+            " {} − {} (t, win) |",
+            display_name(agent),
+            display_name(x)
+        );
+    }
+    o.push_str("\n|---|");
+    for _ in &c.competitors {
+        o.push_str("---|");
+    }
+    o.push('\n');
+    for (name, held) in &c.regimes {
+        let _ = write!(o, "| {} |", regime_label(name, *held));
+        for x in &c.competitors {
+            let d = c.head_to_head(name, x);
+            let _ = write!(
+                o,
+                " {} ({:+.2}, {:.0}%) |",
+                d.diff.fmt(0),
+                d.t,
+                100.0 * d.win_rate
+            );
+        }
+        o.push('\n');
+    }
+    let _ = write!(
+        o,
+        "\n| regime | market maker | PnL at V | share of MM volume |"
     );
     for x in h {
-        let _ = write!(o, " markout@{x} vs V single → competing |");
+        let _ = write!(o, " markout after {} vs V |", steps(*x));
     }
-    o.push_str("\n|---|---|---|---|---|---|");
+    o.push_str("\n|---|---|---|---|");
     for _ in h {
         o.push_str("---|");
     }
     o.push('\n');
-    for rc in runs {
-        let g: Vec<&Pair> = pairs
-            .iter()
-            .filter(|p| p.regime == rc.regime.name)
-            .collect();
+    for (name, held) in &c.regimes {
+        for l in c.lines(name) {
+            let _ = write!(
+                o,
+                "| {} | {} | {} | {:.0}% |",
+                regime_label(name, *held),
+                display_name(&l.strategy),
+                l.pnl_v.fmt(0),
+                100.0 * l.share
+            );
+            for m in &l.markout_v {
+                let _ = write!(o, " {m:+.2} |");
+            }
+            o.push('\n');
+        }
+    }
+
+    // 2. The agent against its own single-MM run.
+    let _ = write!(
+        o,
+        "\n## {} with competitors vs alone\n\n\
+         Paired against the agent's single-MM run of the same seed. The V path and every \
+         exogenous trader's random stream are identical; the shuffle order within a step \
+         is not (more participants), so this pairing is close but not exact.\n\n\
+         | regime | Δ PnL at V vs alone (t, win) | PnL at V alone → competing | \
+         obligation met alone → competing | presence % alone → competing |",
+        display_name(agent)
+    );
+    for x in h {
+        let _ = write!(o, " markout after {} vs V, alone → competing |", steps(*x));
+    }
+    o.push_str("\n|---|---|---|---|---|");
+    for _ in h {
+        o.push_str("---|");
+    }
+    o.push('\n');
+    for (name, held) in &c.regimes {
+        let g = c.regime_rows(name);
         let s1: Vec<(u64, f64)> = g.iter().map(|p| (p.seed, p.single.pnl_v)).collect();
         let s2: Vec<(u64, f64)> = g.iter().map(|p| (p.seed, p.multi.pnl_v)).collect();
         let d = paired(&s2, &s1);
-        let mean = |f: &dyn Fn(&Pair) -> f64| g.iter().map(|p| f(p)).sum::<f64>() / g.len() as f64;
-        let met = |f: &dyn Fn(&Pair) -> bool| {
+        let mean =
+            |f: &dyn Fn(&CompRow) -> f64| g.iter().map(|p| f(p)).sum::<f64>() / g.len() as f64;
+        let met = |f: &dyn Fn(&CompRow) -> bool| {
             100.0 * g.iter().filter(|p| f(p)).count() as f64 / g.len() as f64
-        };
-        let name = if rc.regime.heldout {
-            format!("**{}** (held-out)", rc.regime.name)
-        } else {
-            rc.regime.name.clone()
         };
         let _ = write!(
             o,
-            "| {name} | {} ({:+.2}, {:.0}%) | {:.0} → {:.0} | {:.0}% | {:.0}% → {:.0}% | {:.1} → {:.1} |",
+            "| {} | {} ({:+.2}, {:.0}%) | {:.0} → {:.0} | {:.0}% → {:.0}% | {:.1} → {:.1} |",
+            regime_label(name, *held),
             d.diff.fmt(0),
             d.t,
             100.0 * d.win_rate,
             mean(&|p| p.single.pnl_v),
             mean(&|p| p.multi.pnl_v),
-            100.0 * mean(&|p| p.share),
             met(&|p| p.single.obligation_met),
             met(&|p| p.multi.obligation_met),
             mean(&|p| p.single.presence_pct),
@@ -511,28 +710,30 @@ pub fn met_rate(rows: &[&RunResult]) -> f64 {
 // ---------------------------------------------------------------------------
 
 type Metric = (&'static str, usize, fn(&RunResult) -> f64);
+/// Shown as "n/a (no gate)" where a strategy has no absolute gate.
+const GATE_COLUMN: &str = "% steps gate open";
 /// A summary column: name, decimals, extractor.
 type Column = (String, usize, Box<dyn Fn(&RunResult) -> f64>);
 
 fn metrics() -> Vec<Metric> {
     vec![
-        ("PnL@V", 0, |r| r.pnl_v),
-        ("PnL@mark", 0, |r| r.pnl_mark),
-        ("Sharpe@V", 2, |r| r.sharpe_v),
+        ("PnL at true value V", 0, |r| r.pnl_v),
+        ("PnL at market mid", 0, |r| r.pnl_mark),
+        ("Sharpe at V", 2, |r| r.sharpe_v),
         ("spread", 0, |r| r.spread_pnl),
         ("adverse", 0, |r| r.adverse_pnl),
         ("inventory", 0, |r| r.inventory_pnl),
         ("fees", 0, |r| r.fees),
         ("fills", 0, |r| r.fills as f64),
-        ("inv sd", 1, |r| r.inv_sd),
-        ("max DD@V", 0, |r| r.max_dd_v),
+        ("inventory std dev", 1, |r| r.inv_sd),
+        ("max drawdown at V", 0, |r| r.max_dd_v),
         ("presence %", 1, |r| r.presence_pct),
-        ("own spread", 2, |r| r.quoted_spread),
-        ("size-fail %", 1, |r| r.size_fail_pct),
-        ("clamp %", 1, |r| r.agent.clamp_pct),
-        ("pulled %", 1, |r| r.agent.pulled_pct),
-        ("tox score", 2, |r| r.agent.tox_score_mean),
-        ("gate open %", 1, |r| r.agent.gate_pct),
+        ("own spread (ticks)", 2, |r| r.quoted_spread),
+        ("% steps failing size rule", 1, |r| r.size_fail_pct),
+        ("% steps spread clamped", 1, |r| r.agent.clamp_pct),
+        ("% steps with a side pulled", 1, |r| r.agent.pulled_pct),
+        ("toxicity score", 2, |r| r.agent.tox_score_mean),
+        (GATE_COLUMN, 1, |r| r.agent.gate_pct),
     ]
 }
 
@@ -564,15 +765,16 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
     }
     let _ = writeln!(
         o,
-        "- eval seeds {}..{} (n = {} per cell); tuning seeds 0..{} are never used here",
+        "- eval seeds {}–{} (n = {} per cell); tuning seeds 0–{} are never used here",
         inp.seeds[0],
-        inp.seeds[inp.seeds.len() - 1] + 1,
+        inp.seeds[inp.seeds.len() - 1],
         inp.seeds.len(),
-        base.bench.n_tune
+        base.bench.n_tune - 1
     );
     let _ = writeln!(
         o,
-        "- baseline for paired comparisons: `{baseline}`{}",
+        "- baseline for paired comparisons: {}{}",
+        crate::agent::display_with_id(baseline),
         if baseline == "naive_tuned" {
             format!(
                 " (half-spread {} ticks, frozen by `tune-naive`)",
@@ -581,6 +783,21 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
         } else {
             String::new()
         }
+    );
+    let _ = writeln!(
+        o,
+        "- strategies: {}",
+        inp.strategies
+            .iter()
+            .map(|s| crate::agent::display_with_id(s))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    let _ = writeln!(
+        o,
+        "- MM = market maker; LP = liquidity provider (passive background quoter); \
+         bp = basis point (0.01%); A–S = Avellaneda–Stoikov; V = the hidden true value; \
+         mid = the visible book's mid-price"
     );
     if !inp.skipped.is_empty() {
         let _ = writeln!(
@@ -591,8 +808,9 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
     }
     let _ = writeln!(
         o,
-        "- cells are mean ± 95% CI (t-distribution) over seeds; PnL in tick·lot; \
-         PnL@V = spread + adverse + inventory − fees; markouts in ticks/lot"
+        "- cells are mean ± 95% confidence interval (t-distribution) over seeds; PnL in \
+         tick·lots; PnL at V = spread + adverse selection + inventory − fees; markouts in \
+         ticks per lot"
     );
     let ob = &base.obligation;
     let _ = writeln!(
@@ -600,7 +818,8 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
         "- obligation (§7.1, MiFID II RTS 8 Art. 1): both sides ≥ {} lot, of comparable size \
          (min ≥ {}·max at the best own prices), own spread ≤ {} ticks, on ≥ {:.0}% of \
          steps after warmup and before flatten; **FAILING** = fewer than {:.0}% of a \
-         regime's runs met it, whatever the PnL; kills = runs where the kill switch tripped",
+         regime's runs met it, whatever the PnL; kill-switch trips = runs where the kill \
+         switch tripped",
         ob.min_size_lots,
         ob.min_size_ratio,
         ob.max_spread_ticks,
@@ -625,7 +844,7 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
         mcols.insert(
             8,
             (
-                format!("mo@mid{}", horizons[i]),
+                format!("markout after {} steps (vs mid)", horizons[i]),
                 2,
                 Box::new(move |r: &RunResult| r.markout_mid[i]),
             ),
@@ -633,7 +852,7 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
         mcols.insert(
             9,
             (
-                format!("mo@V{}", horizons[i]),
+                format!("markout after {} steps (vs V)", horizons[i]),
                 2,
                 Box::new(move |r: &RunResult| r.markout_v[i]),
             ),
@@ -656,7 +875,10 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
                 continue;
             }
             let _ = writeln!(o, "\n### {title}\n");
-            let _ = write!(o, "| regime | strategy | obligation met | kills |");
+            let _ = write!(
+                o,
+                "| regime | strategy | obligation met | kill-switch trips |"
+            );
             for (n, _, _) in &mcols {
                 let _ = write!(o, " {n} |");
             }
@@ -684,12 +906,19 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
                     let kills = g.iter().filter(|r| r.kill_step.is_some()).count();
                     let _ = write!(
                         o,
-                        "| {} | {st}{flag} | {:.0}% | {kills} |",
+                        "| {} | {}{flag} | {:.0}% | {kills} |",
                         c.regime.name,
+                        crate::agent::display_name(st),
                         100.0 * met
                     );
-                    for (_, p, f) in &mcols {
-                        let _ = write!(o, " {} |", Ci::of(g.iter().map(|r| f(r))).fmt(*p));
+                    for (n, p, f) in &mcols {
+                        let ci = Ci::of(g.iter().map(|r| f(r)));
+                        let cell = if n == GATE_COLUMN && ci.mean.is_nan() {
+                            "n/a (no gate)".to_string()
+                        } else {
+                            ci.fmt(*p)
+                        };
+                        let _ = write!(o, " {cell} |");
                     }
                     o.push('\n');
                 }
@@ -714,11 +943,13 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
                 }
                 let _ = writeln!(
                     o,
-                    "\nPaired vs `{base_st}` (same seed): Δ = strategy − {base_st}; \
-                     Δadverse = change in the adverse-selection component; Δpresence in \
-                     percentage points\n\n\
-                     | regime | strategy | ΔPnL@V | t | win rate | ΔPnL@mark | t | win rate | Δadverse | t | Δpresence |\n\
-                     |---|---|---|---|---|---|---|---|---|---|---|"
+                    "\nPaired vs {bn} (same seed): Δ = strategy − {bn}; t = paired \
+                     t-statistic; win rate = share of seeds where the strategy did better; \
+                     Δ adverse-selection cost = change in the adverse-selection PnL component \
+                     (positive = a smaller loss)\n\n\
+                     | regime | strategy | Δ PnL at V | t | win rate | Δ PnL at mid | t | win rate | Δ adverse-selection cost | t | Δ presence (percentage points) |\n\
+                     |---|---|---|---|---|---|---|---|---|---|---|",
+                    bn = crate::agent::display_name(base_st)
                 );
                 for c in &regimes {
                     let series = |st: &str, f: fn(&RunResult) -> f64| -> Vec<(u64, f64)> {
@@ -741,9 +972,9 @@ pub fn summary_md(inp: &SummaryInput, rows: &[RunResult]) -> String {
                             })
                             .collect();
                         let label = if met_rate(&g) < ob.min_met_rate {
-                            format!("{st} **FAILING**")
+                            format!("{} **FAILING**", crate::agent::display_name(st))
                         } else {
-                            st.to_string()
+                            crate::agent::display_name(st)
                         };
                         let pv = paired(&series(st, |r| r.pnl_v), &series(base_st, |r| r.pnl_v));
                         let pm = paired(

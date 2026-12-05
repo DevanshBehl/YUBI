@@ -2,49 +2,91 @@
 
 [![ci](https://github.com/DevanshBehl/yubi-challenge-devansh-behl/actions/workflows/ci.yml/badge.svg)](https://github.com/DevanshBehl/yubi-challenge-devansh-behl/actions/workflows/ci.yml)
 
-A deterministic limit-order-book simulator with adversarial traders (informed
-traders, a fee-aware sniper, momentum traders, a held-out flash crash) and a
-market-making agent: Avellaneda–Stoikov plus a toxicity layer and a
-compliance governor (`as_tox_gov`), benchmarked against a tuned naive quoter
-on held-out seeds and a held-out regime. Build spec: `YUBI_MM_SPEC.md`.
-Write-up: `SUBMISSION.md`.
+A deterministic limit-order-book simulator with adversarial traders and a
+market maker (MM) that has to quote both sides against them. The traders
+are informed traders, a fee-aware sniper, momentum traders and a held-out
+flash crash. The submitted agent is **A–S + toxicity + governor
+(submitted)** (`as_tox_gov`): Avellaneda–Stoikov (A–S) quoting plus a
+toxicity layer and a compliance governor. It is benchmarked against
+**Naive MM (tuned baseline)** (`naive_tuned`) and **A–S
+(Avellaneda–Stoikov)** (`as`) on eval seeds 1000–1099 and a held-out
+regime. **One command:** `make run` builds the image from scratch and runs
+the default bench in **49 s cold on a fresh GitHub Actions runner**
+(ubuntu-latest, image pulls included; the job gates at 180 s; see
+[Build timing](#build-timing)).
 
-**One command:** `make run` builds the image from scratch and runs the
-default bench in **49 s cold on a fresh GitHub Actions runner** (ubuntu-latest,
-image pulls included; the job gates at 180 s). See [Build timing](#build-timing).
-
-![Paired ΔPnL@V vs naive_tuned](docs/img/results.svg)
+![Paired Δ PnL at true value V vs Naive MM (tuned baseline)](docs/img/results.svg)
 
 ![Anatomy of a jump](docs/img/jump.svg)
 
-The jump is chosen by a rule declared in the spec before the chart existed
-(eval seed 1000, toxic regime, first ≥ 5σ jump after warmup). `naive_tuned`
-keeps buying into the fall (+38 → +49 lots, −511 over the window);
-`as_tox_gov` pulls its bid, sells into the drop and ends flat (+6). `make run`
-also writes `out/report.html` (self-contained, no scripts): these charts,
-whole-session PnL and inventory paths, markout curves, the paired tables
-with the held-out section and the obligation table.
+The jump is chosen by a rule declared in the spec before the chart existed:
+eval seed 1000, toxic regime, the first ≥ 5σ jump after warmup.
+- **Naive MM (tuned baseline)** enters the window long 38 lots and holds 41
+  into the 10.5-tick drop. That inventory accounts for ≈ −432 of its −511
+  over the window. It then buys a net 8 more lots on the way down, ending
+  at +49.
+- **The submitted agent** holds no inventory into the jump. It sells 4 lots
+  into the drop and ends the window +6.
+
+**Full report:** [`docs/report.html`](docs/report.html) is committed;
+download it and open it locally, since GitHub shows HTML as source. It is
+self-contained, with no scripts. It has these charts, whole-session PnL and
+inventory paths, markout curves, the paired tables with the held-out
+section, the obligation table and the competing-MM head-to-head. `make run`
+writes the same page to `out/report.html`; only `make bench-full` adds the
+competition section.
+
+## Glossary
+
+| term | meaning |
+|---|---|
+| **V** | the hidden true (fundamental) value, a random walk with jumps; agents never see it |
+| **mid** | the midpoint of the visible best bid and ask ("market mid") |
+| **markout** | a fill's gain per lot h steps later: (reference − fill price) × side; negative = picked off |
+| **adverse selection** | losing to better-informed traders: fills just before the price moves against you |
+| **inventory skew** | shifting both quotes away from the side you are already long or short |
+| **γ** | A–S risk aversion: how strongly inventory skews the quotes |
+| **k** | A–S order-arrival decay: how fast fill probability falls with distance from the mid |
+| **obligation / presence** | quote both sides (≥ 1 lot, comparable size, ≤ 6 ticks wide) on ≥ 50% of steps; presence = % of steps that qualify |
+| **governor** | allows a toxicity pull only while presence stays ≥ 60%, counting in-flight steps as absent |
+| **tuning vs eval seeds** | parameters chosen on seeds 0–49 only; results reported on seeds 1000–1099 |
+| **held-out regime** | `heldout_flash`, a flash crash never used for any choice |
+| **paired t-stat** | t-statistic of the per-seed difference between two strategies on the same seed |
+| **tick·lot** | PnL unit: one tick of price on one lot |
+
+Abbreviations: MM = market maker; LP = liquidity provider (a passive
+background quoter); bp = basis point (0.01%). Strategy IDs
+(`naive_tuned`, `as`, `as_tox_gov`, …) are used in configs, CLI flags and
+`results.csv`. The reports use the names above.
 
 ### Competing market makers (late robustness check)
 
 Added in the final round, after the agent was selected, and run only in
-`make bench-full`. `as_tox_gov` shares the market with `naive_tuned` and `as`
-(each with its own risk gate and kill switch). Eval seeds, paired against
-its own single-MM run (`docs/RESULTS_COMPETITION.md`):
+`make bench-full` (`docs/RESULTS_COMPETITION.md`). The submitted agent
+shares one market with Naive MM (tuned baseline) and A–S. Each is a full MM
+with its own risk gate and kill switch. Eval seeds 1000–1099, base fees.
 
-| regime | ΔPnL@V vs single-MM (t) | share of MM volume | obligation met | markout@10 vs V, single → competing |
-|---|---|---|---|---|
-| calm | −101 (−4.9) | 38% | 100% | +0.64 → +0.56 |
-| trending | −373 (−5.5) | 39% | 100% | +0.44 → +0.26 |
-| volatile | +46 (+0.3) | 33% | 100% | +0.52 → +0.50 |
-| toxic | −604 (−10.4) | 34% | 100% | −0.42 → −1.22 |
-| **heldout_flash** | −109 (−3.0) | 36% | 100% | +0.55 → +0.41 |
+**Head-to-head inside the same shared-market runs** (Δ PnL at V, paired by
+seed, with t-stat and win rate), plus the agent against its own single-MM
+run:
 
-- **Compliance survives competition:** every run still meets the
-  obligation.
-- **PnL does not:** it falls in four of five regimes. In toxic, the
-  competitors absorb the uninformed flow at the touch while informed flow
-  still reaches everyone, and `as_tox_gov`'s markout worsens threefold.
+| regime | submitted − Naive MM (tuned) | submitted − A–S | submitted's share of MM volume | submitted vs its single-MM run | obligation met |
+|---|---|---|---|---|---|
+| calm | +267 (t 10.1, 92%) | −189 (t −6.1, 24%) | 38% | −101 (t −4.9) | 100% |
+| trending | +2508 (t 10.1, 88%) | −110 (t −1.5, 42%) | 39% | −373 (t −5.5) | 100% |
+| volatile | +2972 (t 9.5, 81%) | +1526 (t 13.7, 93%) | 33% | +46 (t 0.3) | 100% |
+| toxic | +1712 (t 7.7, 75%) | +1359 (t 13.4, 91%) | 34% | −604 (t −10.4) | 100% |
+| **heldout_flash** | +345 (t 5.1, 70%) | +262 (t 5.3, 68%) | 36% | −109 (t −3.0) | 100% |
+
+- **Head-to-head ranking survives competition.** In the shared market the
+  submitted agent beats the naive MM in every regime. It beats A–S in
+  volatile, toxic and held-out, and loses to it in calm (and in trending,
+  not significantly). This is the same pattern as in single-MM runs.
+- **Compliance survives:** every run still meets the obligation.
+- **Absolute PnL does not.** It falls against the agent's own single-MM run
+  in four of five regimes. In toxic, A–S takes 53% of MM volume at the
+  touch while informed flow still reaches everyone. The agent's markout
+  after 10 steps vs V worsens from −0.42 to −1.22.
 - The agent was designed and tuned as the only MM in the book. This is a
   limitation, not a tuned result.
 
@@ -156,7 +198,7 @@ Calibration, targets and the three parameter changes (momentum threshold
 0.04, sniper jump threshold 3, toxic informed θ 2.5) are in
 docs/CALIBRATION.md.
 
-### Tuned parameters (tuning seeds 0–49 only, lexicographic: obligation first, then mean PnL@V)
+### Tuned parameters (tuning seeds 0–49 only, lexicographic: obligation first, then mean PnL at V)
 
 | strategy | parameter | grid | frozen | note |
 |---|---|---|---|---|
@@ -186,7 +228,7 @@ using the bench's mean σ̂:
 `make run` reports base fees only. Fee sensitivity (0.5 bp maker rebate) is
 in docs/RESULTS_FEES.md (`make bench-full`).
 
-PnL@V is mean ± 95% CI. Δ is paired against `naive_tuned` on the same seed.
+PnL at V is mean ± 95% CI. Δ is paired against `naive_tuned` on the same seed.
 
 | regime | naive_tuned | naive | as | as_gamma0 | Δ as (t, win rate) | Δ as_gamma0 (t) |
 |---|---|---|---|---|---|---|
@@ -211,10 +253,10 @@ Read honestly:
   loses 4,300 per session in trending and is no better than naive in
   volatile, toxic and held-out, with an inventory sd of 15–22.
 
-**PnL decomposition** at V: spread + adverse + inventory − fees = PnL@V. h =
+**PnL decomposition** at V: spread + adverse + inventory − fees = PnL at V. h =
 10 steps for adverse. Fees are 0 at base: a maker pays no fee.
 
-| regime | strategy | spread | adverse | inventory | PnL@V |
+| regime | strategy | spread | adverse | inventory | PnL at V |
 |---|---|---|---|---|---|
 | calm | naive_tuned | 227 | 29 | 69 | 326 |
 | calm | as | 719 | −122 | 14 | 610 |
@@ -266,12 +308,12 @@ runs).
 
 Eval seeds 1000–1099, base fees, paired on the same seed (from
 `make bench-full`; `make run` has `naive_tuned`, `as` and `as_tox`). A cell
-under Δadverse is the change in the adverse-selection component; positive
+under Δ adverse-selection cost is the change in the adverse-selection component; positive
 means less adverse selection.
 
 **Does toxicity add value over A–S?** Δ = strategy − `as`:
 
-| regime | as_tox ΔPnL@V (t) | Δadverse | Δpresence (pp) | pulled % | as_tox_logreg ΔPnL@V (t) | Δadverse | Δpresence |
+| regime | as_tox Δ PnL at V (t) | Δ adverse-selection cost | Δpresence (pp) | % steps with a side pulled | as_tox_logreg Δ PnL at V (t) | Δ adverse-selection cost | Δpresence |
 |---|---|---|---|---|---|---|---|
 | calm | **−270 ± 51 (−10.4)** | −50 | −24.7 | 26.9 | **−330 ± 33 (−19.7)** | +125 | +4.2 |
 | trending | **−186 ± 113 (−3.3)** | −89 | −24.0 | 26.5 | +93 ± 84 (+2.2) | +241 | +4.3 |
@@ -324,7 +366,7 @@ written into spec §5.5 before any v2 run:
 Eval seeds 1000–1099, base fees, paired on the same seed
 (`make bench-full`):
 
-| regime | strategy | met | ΔPnL@V vs `as` (t) | vs `naive_tuned` (t) | Δadverse vs `as` | presence % | pulled % | gate open % |
+| regime | strategy | met | Δ PnL at V vs `as` (t) | vs `naive_tuned` (t) | Δ adverse-selection cost vs `as` | presence % | % steps with a side pulled | % steps gate open |
 |---|---|---|---|---|---|---|---|---|
 | calm | as_widen | 100% | −328 (−17.4) | −44 (−1.0) | +128 | 98.2 | – | – |
 | calm | as_tox (v1) | 100% | −270 (−10.4) | +15 (+0.3) | −50 | 68.9 | 26.9 | – |
@@ -372,7 +414,7 @@ Read honestly:
     −330. The logreg's calm loss is entirely what one tick of widening
     costs.
   - **In toxic,** `as_widen` gains +357 (t 7.2) but `as_tox_logreg` gains
-    +1050, and its Δadverse is 2.5× larger (+1528 vs +607). Volatile shows
+    +1050, and its Δ adverse-selection cost is 2.5× larger (+1528 vs +607). Volatile shows
     the same pattern (+515 vs +97). So beyond widening, the logreg's
     side-specific widening, sizing and lean do add value where flow is
     toxic.
@@ -382,7 +424,7 @@ Read honestly:
 ### Submitted agent
 
 The rule was declared (now in docs/DISCLOSURES.md) before any v2 run (tuning seeds,
-obligation met in all tuning regimes, then the highest mean paired ΔPnL@V
+obligation met in all tuning regimes, then the highest mean paired Δ PnL at V
 vs `naive_tuned`). It selected **`as_tox` (v1)**: mean +752 on tuning seeds,
 ahead of `as_tox_logreg` +510, `as_tox_logreg_v2` +156, `as` +124 and
 `as_tox_v2` +119. Every candidate met the obligation in all four tuning
@@ -416,13 +458,13 @@ documented in docs/DISCLOSURES.md:
 Re-running `yubi-mm select` on tuning seeds:
 - `as_tox` v1 is now ineligible (96% in volatile and toxic).
 - **`as_tox_gov` wins:** eligible under (a) with 100% of runs met in every
-  tuning regime, mean ΔPnL@V +665 vs `naive_tuned`. The runner-up is
+  tuning regime, mean Δ PnL at V +665 vs `naive_tuned`. The runner-up is
   `as_tox_logreg` at +510.
 
 It is the default agent and is in `make run`. Its eval numbers, as they
 came out (seeds 1000–1099, base fees, paired):
 
-| regime | met | PnL@V | Δ vs `naive_tuned` (t, win) | Δ vs `as` (t, win) | Δadverse vs `as` | presence % (min run) | pulled % | governor-blocked % |
+| regime | met | PnL at V | Δ vs `naive_tuned` (t, win) | Δ vs `as` (t, win) | Δ adverse-selection cost vs `as` | presence % (min run) | % steps with a side pulled | % steps governor blocked a pull |
 |---|---|---|---|---|---|---|---|---|
 | calm | 100% | 368 | +42 (+0.9, 55%) | −242 (−11.0, 15%) | −40 | 70.6 (61.6) | 25.3 | 2.1 |
 | trending | 100% | 152 | −381 (−1.1, 44%) | −111 (−2.0, 42%) | −84 | 70.6 (61.1) | 24.5 | 2.0 |

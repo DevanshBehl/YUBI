@@ -315,6 +315,31 @@ pub struct SessionOutput {
     pub trace: Option<Vec<TraceStep>>,
     /// Lots traded by each competing MM (`add_competitor` order).
     pub competitor_qty: Vec<u64>,
+    /// Each competing MM's own results (`add_competitor` order).
+    pub competitors: Vec<CompetitorResult>,
+}
+
+/// A competing MM's results in a shared-market session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompetitorResult {
+    /// `Agent::name()`.
+    pub strategy: String,
+    /// Lots traded (maker + taker).
+    pub qty: u64,
+    /// Cash + inventory × V at close (ticks·lots).
+    pub pnl_v: f64,
+    /// Mean markout vs V per lot at each `sim.markout_horizons` entry.
+    pub markout_v: Vec<f64>,
+}
+
+/// A competing MM's state during a session.
+struct Competitor {
+    /// Participant index.
+    idx: usize,
+    gate: RiskGate,
+    qty: u64,
+    /// `(step, bought, price, qty)`.
+    fills: Vec<(u64, bool, u64, u64)>,
 }
 
 /// One step of the primary MM's trace (`Simulation::trace`), sampled after
@@ -357,8 +382,8 @@ pub struct Simulation<'a> {
     trace: Option<Vec<TraceStep>>,
     /// Fills of the primary MM in the current step (for the trace).
     step_fills: Vec<(bool, Price, u64)>,
-    /// Competing MMs: participant index, own risk gate, lots traded.
-    competitors: Vec<(usize, RiskGate, u64)>,
+    /// Competing MMs.
+    competitors: Vec<Competitor>,
 }
 
 impl<'a> Simulation<'a> {
@@ -423,12 +448,16 @@ impl<'a> Simulation<'a> {
             latency: self.cfg.base.sim.mm_latency,
             inbox: Vec::new(),
         });
-        self.competitors
-            .push((n, RiskGate::new(&self.cfg.base.risk), 0));
+        self.competitors.push(Competitor {
+            idx: n,
+            gate: RiskGate::new(&self.cfg.base.risk),
+            qty: 0,
+            fills: Vec::new(),
+        });
     }
 
     fn competitor(&self, i: usize) -> Option<usize> {
-        self.competitors.iter().position(|c| c.0 == i)
+        self.competitors.iter().position(|c| c.idx == i)
     }
 
     /// Record every engine command and digest every event (`run --record`,
@@ -497,9 +526,11 @@ impl<'a> Simulation<'a> {
                         }
                     }
                     for c in &mut self.competitors {
-                        let a = account_of(c.0);
+                        let a = account_of(c.idx);
                         if maker_account == a || taker_account == a {
-                            c.2 += qty;
+                            c.qty += qty;
+                            let bought = (taker_account == a) == (taker_side == Side::Buy);
+                            c.fills.push((step, bought, price, qty));
                         }
                     }
                     if self.active {
@@ -574,14 +605,14 @@ impl<'a> Simulation<'a> {
             self.cfg.base.engine.initial_reference,
         );
         for k in 0..self.competitors.len() {
-            let i = self.competitors[k].0;
+            let i = self.competitors[k].idx;
             let account = self.participants[i].account;
             let mtm = self.ledger.mtm_ticks(account, mark);
             let tox = match &self.participants[i].who {
                 Who::Mm(a) => a.toxicity(),
                 Who::Trader(_) => None,
             };
-            if self.competitors[k].1.observe(t, mtm, tox).is_some() {
+            if self.competitors[k].gate.observe(t, mtm, tox).is_some() {
                 for o in self.engine.book().orders_of(account) {
                     let ev = self.apply(Command::Cancel {
                         account,
@@ -670,7 +701,7 @@ impl<'a> Simulation<'a> {
                         ),
                         flatten: flatten_at(&s, t),
                     };
-                    if let Err(reason) = self.competitors[k].1.check(&action, &ctx) {
+                    if let Err(reason) = self.competitors[k].gate.check(&action, &ctx) {
                         let (request_id, order_id) = match &action {
                             Action::Place(r) => (Some(r.request_id), None),
                             Action::Replace(id, _, _, r) => (Some(*r), Some(*id)),
@@ -779,7 +810,7 @@ impl<'a> Simulation<'a> {
                     (is_mm || comp.is_some()) && can_quote,
                 );
                 view.kill_switch = match comp {
-                    Some(k) => self.competitors[k].1.killed().is_some(),
+                    Some(k) => self.competitors[k].gate.killed().is_some(),
                     None => is_mm && self.gate.killed().is_some(),
                 };
                 let p = &mut self.participants[i];
@@ -852,6 +883,22 @@ impl<'a> Simulation<'a> {
             Who::Mm(a) => a.report(),
             Who::Trader(_) => crate::agent::AgentReport::default(),
         };
+        let competitors: Vec<CompetitorResult> = self
+            .competitors
+            .iter()
+            .map(|c| {
+                let acct = self.ledger.account(self.participants[c.idx].account);
+                CompetitorResult {
+                    strategy: match &self.participants[c.idx].who {
+                        Who::Mm(a) => a.name().to_string(),
+                        Who::Trader(_) => String::new(),
+                    },
+                    qty: c.qty,
+                    pnl_v: acct.cash as f64 / CASH_SCALE as f64 + acct.inventory as f64 * v_close,
+                    markout_v: self.tracker.v_markouts(&c.fills, &s.markout_horizons),
+                }
+            })
+            .collect();
         let result = self.tracker.finish(
             id,
             &s.markout_horizons,
@@ -869,7 +916,8 @@ impl<'a> Simulation<'a> {
             recording: self.recording.take(),
             v_path_len: s.close_step as usize,
             trace: self.trace.take(),
-            competitor_qty: self.competitors.iter().map(|c| c.2).collect(),
+            competitor_qty: self.competitors.iter().map(|c| c.qty).collect(),
+            competitors,
         }
     }
 }

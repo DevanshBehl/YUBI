@@ -61,3 +61,36 @@ fn competitors_change_the_market() {
     let (multi, ..) = run("calm", 1004, &["naive_tuned", "as"]);
     assert_ne!(single, multi);
 }
+
+#[test]
+fn competitor_results_are_reported_per_mm() {
+    let cfg = load("toxic");
+    let fees = Fees::from_config(&cfg.base.ledger);
+    let go = || {
+        let mut sim = Simulation::new(&cfg, "as_tox_gov", 1005, fees).unwrap();
+        for c in ["naive_tuned", "as"] {
+            sim.add_competitor(build_strategy(c, &cfg.base).unwrap());
+        }
+        sim.run(RunId {
+            strategy: "as_tox_gov".into(),
+            regime: "toxic".into(),
+            seed: 1005,
+            fee_case: "base".into(),
+        })
+    };
+    let out = go();
+    let names: Vec<&str> = out
+        .competitors
+        .iter()
+        .map(|c| c.strategy.as_str())
+        .collect();
+    assert_eq!(names, ["naive_tuned", "as"]);
+    for (c, &q) in out.competitors.iter().zip(&out.competitor_qty) {
+        assert_eq!(c.qty, q);
+        assert!(c.pnl_v.is_finite() && c.pnl_v != 0.0, "{c:?}");
+        assert_eq!(c.markout_v.len(), cfg.base.sim.markout_horizons.len());
+        assert!(c.markout_v.iter().all(|m| m.is_finite()), "{c:?}");
+    }
+    // Deterministic per MM, not only for the primary.
+    assert_eq!(go().competitors, out.competitors);
+}

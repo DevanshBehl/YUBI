@@ -14,6 +14,31 @@ use crate::engine::{
     MarketStatus, OrderId, OrderRequest, Price, Qty, RequestId, RestingOrder, Side,
 };
 
+/// Reader-facing name of a strategy ID, used by every human-readable output
+/// (`summary.md`, `report.html`, `latency.md`, competition and fee reports).
+/// IDs stay unchanged in configs, CLI flags and `results.csv`.
+pub fn display_name(id: &str) -> String {
+    let s = match id {
+        "naive" => "Naive MM",
+        "naive_tuned" => "Naive MM (tuned baseline)",
+        "as" => "A–S (Avellaneda–Stoikov)",
+        "as_gamma0" => "A–S, no inventory skew",
+        "as_widen" => "A–S + 1-tick widening (control)",
+        "as_tox" => "A–S + toxicity v1",
+        "as_tox_gov" => "A–S + toxicity + governor (submitted)",
+        "as_tox_logreg" => "A–S + logreg toxicity v1",
+        "as_tox_v2" => "A–S + toxicity v2 (absolute gate)",
+        "as_tox_logreg_v2" => "A–S + logreg toxicity v2 (absolute gate)",
+        other => other,
+    };
+    s.to_string()
+}
+
+/// Display name followed by the ID, for the first mention in a document.
+pub fn display_with_id(id: &str) -> String {
+    format!("{} (`{id}`)", display_name(id))
+}
+
 /// What an agent may ask the exchange to do. Delivered after the agent's
 /// latency (§4.1). For a market maker every action passes the risk gate (§7).
 #[derive(Debug, Clone, PartialEq, Eq)]

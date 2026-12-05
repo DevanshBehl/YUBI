@@ -19,6 +19,6 @@ Wall-clock time of each `Agent::on_step` call (`std::time::Instant`, inside the 
 
 | strategy | runs | calls | median p50 (µs) | median p99 (µs) | max p99 (µs) | max (µs) |
 |---|---|---|---|---|---|---|
-| as | 500 | 2655000 | 0.29 | 0.58 | 2.54 | 1551.75 |
-| as_tox_gov | 500 | 2655000 | 0.33 | 0.58 | 2.50 | 1273.96 |
-| naive_tuned | 500 | 2655000 | 0.04 | 0.12 | 0.58 | 98.17 |
+| A–S (Avellaneda–Stoikov) (`as`) | 500 | 2655000 | 0.29 | 0.58 | 2.54 | 1551.75 |
+| A–S + toxicity + governor (submitted) (`as_tox_gov`) | 500 | 2655000 | 0.33 | 0.58 | 2.50 | 1273.96 |
+| Naive MM (tuned baseline) (`naive_tuned`) | 500 | 2655000 | 0.04 | 0.12 | 0.58 | 98.17 |

@@ -446,12 +446,15 @@ Per run, `results.csv` reports `presence_pct`, `quoted_spread` (mean own spread 
 - the paired results table with its held-out section;
 - the obligation table.
 
+**Readability (last polish round):** every human-readable output uses one display-name mapping (`agent::display_name`; IDs unchanged in configs, CLI and `results.csv`), metric headers in full words, inclusive seed/step ranges, a glossary, and wide tables in horizontal-scroll containers with the regime and strategy columns pinned. `make bench-full` adds the competing-MM section to the report and copies it to `docs/report.html`.
+
 **Output format:** self-contained HTML with inline SVG, no JavaScript. The jump and results charts are also written to `out/img/{jump,results}.svg` and copied to `docs/img/` for the README.
 
 **Competing market makers (final round; late robustness check, `make bench-full` only, eval seeds, no tuning):**
 - **Setup:** the default agent shares the market with `bench.competitors` (`naive_tuned`, `as`). Each competitor is a full MM with its own account, risk gate, kill switch, `mm_latency` and warmup. Competitors use their own RNG stream (`stream::COMPETITOR`).
 - **Pairing:** each competing session is paired with the default agent's single-MM session of the same seed.
 - **Reported per regime:** ΔPnL@V (competing − single, t, win rate); the agent's share of MM volume (own / (own + competitors')); obligation met and presence; markout vs V at each horizon.
+- **Head-to-head (last polish round):** inside the same shared-market runs, each MM's PnL at V (cash + inventory × V at close), share of MM volume and markouts vs V; and agent − each competitor, paired by seed (t, win rate). Reported as it came out.
 - **Output:** `out-full/competition.md`, copied to `docs/RESULTS_COMPETITION.md`.
 - **Scope:** nothing is selected or tuned on it. Single-MM runs are unchanged (byte-identical results).
 

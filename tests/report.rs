@@ -56,6 +56,7 @@ fn report_is_self_contained_and_deterministic() {
         &runs,
         &rows,
         "# Bench summary\n\n| a | b |\n|---|---|\n| 1 | **2** |\n",
+        None,
     )
     .unwrap();
     let b = build(
@@ -63,6 +64,7 @@ fn report_is_self_contained_and_deterministic() {
         &runs,
         &rows,
         "# Bench summary\n\n| a | b |\n|---|---|\n| 1 | **2** |\n",
+        None,
     )
     .unwrap();
     assert_eq!(a.html, b.html);
@@ -76,13 +78,24 @@ fn report_is_self_contained_and_deterministic() {
                     == lower.matches("http://www.w3.org/2000/svg").count()
         );
         assert!(!lower.contains("https://"), "no external references");
-        assert!(!lower.contains("nan"), "a NaN leaked into the page");
+        assert!(
+            !doc.contains("NaN") && !doc.contains(">nan<") && !doc.contains(" inf"),
+            "a NaN leaked"
+        );
     }
     assert!(a.html.contains("Anatomy of a jump") && a.html.contains("<td><strong>2</strong></td>"));
     assert_eq!(
         a.images.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
         ["jump.svg", "results.svg"]
     );
+    // Display names, a glossary, scrollable tables, the competition note.
+    assert!(a
+        .html
+        .contains("A–S + toxicity + governor (submitted) (<code>as_tox_gov</code>)"));
+    assert!(a.html.contains("<h2>Glossary</h2>") && a.html.contains("class=\"scroll\""));
+    assert!(a
+        .html
+        .contains("Computed only by <code>make bench-full</code>"));
     // The page names the jump the rule picks.
     assert!(a.html.contains("Found at step 1129"));
 }
